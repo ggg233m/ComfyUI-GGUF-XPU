@@ -206,6 +206,30 @@ GEMMA3_SD_MAP.update({
     "post_attention_norm": "post_attention_layernorm",
 })
 
+# Qwen3-VL vision tower (MiniMax H3 uses the truncated 32B encoder).
+# llama.cpp mmproj names -> ComfyUI visual.* names.
+CLIP_VISION_QWEN3_MAP = {
+    "v.deepstack.8.":  "visual.deepstack_merger_list.0.",
+    "v.deepstack.16.": "visual.deepstack_merger_list.1.",
+    "v.deepstack.24.": "visual.deepstack_merger_list.2.",
+    "v.deepstack.":    "visual.deepstack_merger_list.",
+    ".fc": ".linear_fc",
+    "mm.0": "visual.merger.linear_fc1",
+    "mm.2": "visual.merger.linear_fc2",
+    "v.post_ln": "visual.merger.norm",
+    "mm.": "visual.merger.mlp.",
+    "v.patch_embd": "visual.patch_embed.proj",
+    "v.position_embd.weight": "visual.pos_embed.weight",
+    "v.blk.": "visual.blocks.",
+    "attn_qkv": "attn.qkv",
+    "attn_out": "attn.proj",
+    "ffn_up": "mlp.linear_fc1",
+    "ffn_down": "mlp.linear_fc2",
+    "ffn_gate": "mlp.linear_fc2",
+    "ln1.": "norm1.",
+    "ln2.": "norm2.",
+}
+
 CLIP_VISION_SD_MAP = {
     "mm.": "visual.merger.mlp.",
     "v.post_ln.": "visual.merger.ln_q.",
@@ -305,8 +329,13 @@ def gguf_mmproj_loader(path):
         w2 = dequantize_tensor(vsd.pop("v.patch_embd.weight.1"), dtype=torch.float32)
         vsd["v.patch_embd.weight"] = torch.stack([w1, w2], dim=2)
 
-    # run main replacement
-    vsd = sd_map_replace(vsd, CLIP_VISION_SD_MAP)
+    # Qwen3-VL (MiniMax H3) ships deepstack mergers; those keys never exist in
+    # the Qwen2-VL layout, so presence of any "deepstack" key selects the
+    # Qwen3 mapping table instead of the legacy one.
+    if any("deepstack" in key for key in vsd):
+        vsd = sd_map_replace(vsd, CLIP_VISION_QWEN3_MAP)
+    else:
+        vsd = sd_map_replace(vsd, CLIP_VISION_SD_MAP)
 
     # handle split Q/K/V
     if "visual.blocks.0.attn_q.weight" in vsd:
@@ -498,9 +527,19 @@ def gguf_clip_loader(path):
             sd = sd_map_replace(sd, LLAMA_SD_MAP)
         if arch == "llama":
             sd = llama_permute(sd, 32, 8) # L3 / Mistral
-        if arch == "qwen2vl":
+        if arch in {"qwen2vl", "qwen3vl"}:
             vsd = gguf_mmproj_loader(path)
-            sd.update(vsd)
+            if vsd:
+                # MiniMax-H3's truncated Qwen3-VL-32B is detected by the
+                # presence of visual.deepstack_merger_list (the generic
+                # qwen2vl mapper emits model.visual.*, which makes ComfyUI
+                # instantiate the 8B encoder instead).
+                if arch == "qwen3vl" and "model.layers.49.self_attn.q_proj.weight" in sd:
+                    vsd = {
+                        (k.replace("model.visual.", "visual.", 1) if k.startswith("model.visual.") else k): v
+                        for k, v in vsd.items()
+                    }
+                sd.update(vsd)
     else:
         pass
     return sd

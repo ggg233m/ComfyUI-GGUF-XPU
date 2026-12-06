@@ -1,4 +1,5 @@
 # (c) City96 || Apache-2.0 (apache.org/licenses/LICENSE-2.0)
+import os
 import torch
 import logging
 import inspect
@@ -13,7 +14,7 @@ import comfy.model_patcher
 import comfy.model_management
 import folder_paths
 
-from .ops import GGMLOps, move_patch_to_device
+from .ops import GGMLOps, GGMLTensor, move_patch_to_device
 from .loader import gguf_sd_loader, gguf_clip_loader
 from .dequant import is_quantized, is_torch_compatible
 
@@ -31,6 +32,34 @@ def update_folder_names_and_paths(key, targets=[]):
 # Add a custom keys for files ending in .gguf
 update_folder_names_and_paths("unet_gguf", ["diffusion_models", "unet"])
 update_folder_names_and_paths("clip_gguf", ["text_encoders", "clip"])
+
+def _detach_cpu_mmap_module(module, offload_device):
+    """Detach mmap-backed CPU weights directly in RAM without bouncing through GPU VRAM."""
+    for name, param in list(module._parameters.items()):
+        if param is None or param.device != offload_device:
+            continue
+        raw = torch.Tensor.clone(torch.Tensor._make_subclass(torch.Tensor, param, False))
+        if isinstance(param, GGMLTensor):
+            raw = GGMLTensor(
+                raw,
+                tensor_type=getattr(param, "tensor_type", None),
+                tensor_shape=getattr(param, "tensor_shape", raw.shape),
+                patches=getattr(param, "patches", []).copy(),
+            )
+        module._parameters[name] = torch.nn.Parameter(raw, requires_grad=param.requires_grad)
+    for name, buf in list(module._buffers.items()):
+        if buf is None or buf.device != offload_device:
+            continue
+        raw = torch.Tensor.clone(torch.Tensor._make_subclass(torch.Tensor, buf, False))
+        if isinstance(buf, GGMLTensor):
+            raw = GGMLTensor(
+                raw,
+                tensor_type=getattr(buf, "tensor_type", None),
+                tensor_shape=getattr(buf, "tensor_shape", raw.shape),
+                patches=getattr(buf, "patches", []).copy(),
+            )
+        module._buffers[name] = raw
+
 
 class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
     patch_on_device = False
@@ -81,13 +110,64 @@ class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
     def pin_weight_to_device(self, key):
         op_key = key.rsplit('.', 1)[0]
         if not self.mmap_released and op_key in self.named_modules_to_munmap:
-            # TODO: possible to OOM, find better way to detach
-            self.named_modules_to_munmap[op_key].to(self.load_device).to(self.offload_device)
+            mod = self.named_modules_to_munmap[op_key]
+            if getattr(self.offload_device, "type", None) == "cpu":
+                _detach_cpu_mmap_module(mod, self.offload_device)
+            else:
+                mod.to(self.load_device).to(self.offload_device)
             del self.named_modules_to_munmap[op_key]
         super().pin_weight_to_device(key)
 
     mmap_released = False
     named_modules_to_munmap = {}
+
+    def _load_list(self, for_dynamic=False, default_device=None):
+        loading = super()._load_list(for_dynamic=for_dynamic, default_device=default_device)
+        if (
+            for_dynamic
+            or not loading
+            or getattr(self.offload_device, "type", None) != "cpu"
+            or os.environ.get("COMFYUI_GGUF_TE_RESIDENCY_OPT", "1").strip().lower() in ("0", "false", "no", "off")
+        ):
+            return loading
+
+        # VLM 文本编码器（如 Qwen3-VL-32B）：
+        # 1) 巨型反量化词表（embed_tokens，~1.5 GB）全流程只查 1 次表，留 CPU 行查即可，腾出显存；
+        # 2) 视觉分支（.visual.，~736 MB）会连跑 11+ 遍，优先装入显存避免反复 PCIe 搬运。
+        def _is_visual_name(name):
+            return ".visual." in name or name.startswith("visual.")
+
+        visual_mem = sum(x[1] for x in loading if _is_visual_name(x[2]))
+        has_visual = 0 < visual_mem < 2 * 1024 ** 3
+        has_large_embed = False
+        out = []
+        visual_boost = 1 << 28  # 256 MiB：高于单层 LLM 线性层，但远小于总显存预算
+        for item in loading:
+            module_offload_mem, module_mem, name, mod, params = item
+            if (
+                isinstance(mod, torch.nn.Embedding)
+                and module_mem >= 256 * 1024 * 1024
+                and mod.weight is not None
+                and mod.weight.device.type == "cpu"
+                and not is_quantized(mod.weight)
+                and f"{name}.weight" not in self.patches
+                and not getattr(mod.weight, "patches", None)
+            ):
+                has_large_embed = True
+                # 该词表已在 loader.py 中反量化为匿名 CPU 张量，非 mmap 映射，无需 munmap 拷贝
+                self.named_modules_to_munmap.pop(name, None)
+                continue
+            if has_visual and _is_visual_name(name):
+                out.append((module_offload_mem + visual_boost, module_mem, name, mod, params))
+            else:
+                out.append(item)
+
+        if has_large_embed or has_visual:
+            logging.info(
+                "[ComfyUI-GGUF] TE residency opt: keep_cpu_embed=%s, prioritize_visual=%s (visual=%.1f MiB)",
+                has_large_embed, has_visual, visual_mem / (1024 ** 2),
+            )
+        return out
 
     def load(self, *args, force_patch_weights=False, **kwargs):
         if not self.mmap_released:
@@ -113,9 +193,13 @@ class GGUFModelPatcher(comfy.model_patcher.ModelPatcher):
                             continue
             if linked and self.load_device != self.offload_device:
                 logging.info(f"Attempting to release mmap ({len(linked)})")
-                for n, m in linked:
-                    # TODO: possible to OOM, find better way to detach
-                    m.to(self.load_device).to(self.offload_device)
+                if getattr(self.offload_device, "type", None) == "cpu":
+                    for n, m in linked:
+                        _detach_cpu_mmap_module(m, self.offload_device)
+                else:
+                    for n, m in linked:
+                        # TODO: possible to OOM, find better way to detach
+                        m.to(self.load_device).to(self.offload_device)
             self.mmap_released = True
             self.named_modules_to_munmap = {}
 
@@ -197,6 +281,18 @@ class UnetLoaderGGUFAdvanced(UnetLoaderGGUF):
         }
     TITLE = "Unet Loader (GGUF/Advanced)"
 
+def _reload_gguf_clip_patcher(clip_paths, clip_type, disable_dynamic=False):
+    """Rebuild a GGUF text-encoder patcher straight from disk.
+
+    Used as ``ModelPatcher.cached_patcher_init``. ClipProj's hard free drops
+    the weight storage so the OS can reclaim it; this factory is how the
+    weights come back on the next encode.
+    """
+    loader = CLIPLoaderGGUF()
+    clip = loader.load_patcher(clip_paths, clip_type, loader.load_data(clip_paths))
+    return clip.patcher
+
+
 class CLIPLoaderGGUF:
     @classmethod
     def INPUT_TYPES(s):
@@ -243,6 +339,15 @@ class CLIPLoaderGGUF:
             embedding_directory = folder_paths.get_folder_paths("embeddings"),
         )
         clip.patcher = GGUFModelPatcher.clone(clip.patcher)
+        # Register a disk-backed reload factory so a hard-freed encoder can be
+        # rebuilt from the GGUF file instead of being resurrected from empty
+        # storage. ClipProj's hard free drops the weight storage to return the
+        # RAM to the OS; without this factory ComfyUI has no way to bring the
+        # weights back and the next encode silently uses garbage.
+        clip.patcher.cached_patcher_init = (
+            _reload_gguf_clip_patcher,
+            (clip_paths, clip_type),
+        )
         return clip
 
     def load_clip(self, clip_name, type="stable_diffusion"):
