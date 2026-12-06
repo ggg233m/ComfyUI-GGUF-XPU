@@ -250,6 +250,30 @@ class GGMLOps(comfy.ops.manual_cast):
             return self._conv_forward(input, weight, bias)
 
     class Embedding(GGMLLayer, comfy.ops.manual_cast.Embedding):
+        def forward_comfy_cast_weights(self, input, out_dtype=None):
+            if (
+                not self.is_ggml_quantized()
+                and self.weight is not None
+                and self.weight.device.type == "cpu"
+                and input.device.type != "cpu"
+                and not getattr(self.weight, "patches", None)
+                and not getattr(self, "weight_function", None)
+            ):
+                # 词表常驻 CPU 时只按 token id 收集行再传少量结果到设备，避免搬运整张 1.5 GB 词表
+                w = torch.Tensor(self.weight) if isinstance(self.weight, GGMLTensor) else self.weight
+                out = torch.nn.functional.embedding(
+                    input.cpu(),
+                    w,
+                    self.padding_idx,
+                    self.max_norm,
+                    self.norm_type,
+                    self.scale_grad_by_freq,
+                    self.sparse,
+                )
+                target_dtype = out_dtype if out_dtype is not None else out.dtype
+                return out.to(device=input.device, dtype=target_dtype)
+            return super().forward_comfy_cast_weights(input, out_dtype=out_dtype)
+
         def forward_ggml_cast_weights(self, input, out_dtype=None):
             output_dtype = out_dtype
             if self.weight.dtype == torch.float16 or self.weight.dtype == torch.bfloat16:

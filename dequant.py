@@ -454,6 +454,68 @@ def get_compiled_dequant(func, device_type):
     return _compile_cache[cache_key]
 
 
+# ============================================================================
+# Native SYCL XPU GGUF Dequantization (DG2 / Intel Arc)
+# ============================================================================
+USE_XPU_SYCL_KERNELS = os.environ.get("COMFYUI_GGUF_XPU_SYCL", "1").strip().lower() not in ("0", "false", "no", "off")
+_XPU_SYCL_QTYPES = frozenset({
+    gguf.GGMLQuantizationType.IQ4_XS,
+    gguf.GGMLQuantizationType.Q5_K,
+    gguf.GGMLQuantizationType.Q4_K,
+    gguf.GGMLQuantizationType.Q6_K,
+    gguf.GGMLQuantizationType.Q8_0,
+    gguf.GGMLQuantizationType.Q4_0,
+    gguf.GGMLQuantizationType.Q4_1,
+    gguf.GGMLQuantizationType.IQ4_NL,
+})
+_XPU_SYCL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_XPU_SYCL_OP = None
+_XPU_SYCL_TRIED = False
+_XPU_SYCL_LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xpu_dequant", "gguf_dequant_xpu.pyd")
+_XPU_SYCL_CPU_STREAM_MIN_ELEMS = 16 * 1024 * 1024  # Stream large CPU tensors (e.g. token_embd) via XPU
+
+
+def _get_xpu_sycl_op():
+    global _XPU_SYCL_OP, _XPU_SYCL_TRIED
+    if not USE_XPU_SYCL_KERNELS:
+        return None
+    if _XPU_SYCL_TRIED:
+        return _XPU_SYCL_OP
+    _XPU_SYCL_TRIED = True
+    try:
+        if os.path.isfile(_XPU_SYCL_LIB) and hasattr(torch, "xpu") and torch.xpu.is_available():
+            torch.ops.load_library(_XPU_SYCL_LIB)
+            op = getattr(getattr(torch.ops, "comfyui_gguf_xpu", None), "dequantize", None)
+            if op is not None:
+                _XPU_SYCL_OP = op
+                logging.info("ComfyUI-GGUF: Loaded native SYCL XPU dequant kernels (%s)", _XPU_SYCL_LIB)
+    except Exception as exc:
+        logging.warning("ComfyUI-GGUF: Failed to load native SYCL XPU dequant kernels: %s", exc)
+        _XPU_SYCL_OP = None
+    return _XPU_SYCL_OP
+
+
+def _dequantize_xpu_sycl(blocks, qtype, out_dtype):
+    op = _get_xpu_sycl_op()
+    if op is None:
+        return None
+    return op(blocks, int(qtype), out_dtype)
+
+
+def _dequantize_cpu_via_xpu_sycl(blocks, qtype, block_size, out_dtype):
+    op = _get_xpu_sycl_op()
+    if op is None:
+        return None
+    n_blocks = blocks.shape[0]
+    chunk_blocks = 65536 if block_size == 256 else 524288  # ~32 MiB output chunk on XPU
+    out = torch.empty((n_blocks, block_size), dtype=out_dtype, device=blocks.device)
+    for start in range(0, n_blocks, chunk_blocks):
+        stop = min(start + chunk_blocks, n_blocks)
+        part = op(blocks[start:stop].to("xpu"), int(qtype), out_dtype)
+        out[start:stop].copy_(part.to(blocks.device))
+    return out
+
+
 TORCH_COMPATIBLE_QTYPES = (None, gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16)
 
 def is_torch_compatible(tensor):
@@ -470,6 +532,38 @@ def dequantize_tensor(tensor, dtype=None, dequant_dtype=None):
     if qtype in TORCH_COMPATIBLE_QTYPES:
         return tensor.to(dtype)
     elif qtype in dequantize_functions:
+        # Native SYCL XPU path computes in FP32 registers and stores directly to target dtype,
+        # avoiding intermediate FP32 buffers and extra casts when dequant_dtype is default/target.
+        if (
+            USE_XPU_SYCL_KERNELS
+            and qtype in _XPU_SYCL_QTYPES
+            and dequant_dtype in (None, "target")
+            and (dtype is None or dtype in _XPU_SYCL_DTYPES)
+            and tensor.device.type == "xpu"
+            and _get_xpu_sycl_op() is not None
+        ):
+            target_dtype = dtype if dtype is not None else torch.float32
+            return dequantize(tensor.data, qtype, oshape, dtype=target_dtype)
+        if (
+            USE_XPU_SYCL_KERNELS
+            and qtype in _XPU_SYCL_QTYPES
+            and dequant_dtype in (None, "target")
+            and (dtype is None or dtype in _XPU_SYCL_DTYPES)
+            and tensor.device.type == "cpu"
+            and tensor.numel() * 2 >= _XPU_SYCL_CPU_STREAM_MIN_ELEMS
+            and _get_xpu_sycl_op() is not None
+        ):
+            try:
+                block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
+                rows = tensor.data.reshape(-1).view(torch.uint8)
+                n_blocks = rows.numel() // type_size
+                blocks = rows.reshape((n_blocks, type_size))
+                target_dtype = dtype if dtype is not None else torch.float32
+                res = _dequantize_cpu_via_xpu_sycl(blocks, qtype, block_size, target_dtype)
+                if res is not None:
+                    return res.reshape(oshape)
+            except Exception as exc:
+                logging.debug("ComfyUI-GGUF: XPU-streamed CPU dequant fallback: %s", exc)
         dequant_dtype = dtype if dequant_dtype == "target" else dequant_dtype
         return dequantize(tensor.data, qtype, oshape, dtype=dequant_dtype).to(dtype)
     else:
@@ -522,6 +616,25 @@ def _dequantize_kitchen(blocks, qtype, block_size, dtype=None):
     return output.reshape(blocks.shape[0], block_size)
 
 
+def _dequant_row_chunk(n_blocks, block_size, dtype, device_type):
+    """Rows per dequantize slice, chosen so one slice stays ~32 MiB."""
+    if n_blocks <= 1:
+        return n_blocks
+    elem = 4 if dtype in (None, torch.float32) else 2
+    per_row = max(1, block_size * elem)
+    target = 32 * 1024 * 1024
+    rows = max(1, target // per_row)
+    if device_type not in ('xpu', 'cuda'):
+        return n_blocks
+    try:
+        free, _total = torch.xpu.mem_get_info() if device_type == 'xpu' else (torch.cuda.mem_get_info())
+        budget = max(int(free * 0.10), 8 * 1024 * 1024)
+        rows = min(rows, max(1, budget // per_row))
+    except Exception:
+        pass
+    return max(1, min(rows, n_blocks))
+
+
 def dequantize(data, qtype, oshape, dtype=None):
     """
     Dequantize tensor back to usable shape/dtype
@@ -542,7 +655,26 @@ def dequantize(data, qtype, oshape, dtype=None):
     
     # Select dequantization implementation
     device_type = data.device.type
-    
+
+    # Try native SYCL XPU kernel first (fastest, zero intermediate buffers)
+    if (
+        device_type == "xpu"
+        and USE_XPU_SYCL_KERNELS
+        and qtype in _XPU_SYCL_QTYPES
+        and (dtype is None or dtype in _XPU_SYCL_DTYPES)
+    ):
+        out_dtype = dtype if dtype is not None else torch.float32
+        result = _dequantize_xpu_sycl(blocks, qtype, out_dtype)
+        if result is not None:
+            if DEBUG_KERNEL_SELECTION:
+                logging.info(
+                    "ComfyUI-GGUF: Using native SYCL XPU kernel for %s (%d blocks, out=%s)",
+                    qtype.name,
+                    n_blocks,
+                    out_dtype,
+                )
+            return result.reshape(oshape)
+
     if _use_kitchen_for(qtype, device_type, dtype):
         if DEBUG_KERNEL_SELECTION:
             logging.info(
@@ -579,9 +711,22 @@ def dequantize(data, qtype, oshape, dtype=None):
     # Optionally use torch.compile for other quantization types
     if USE_TORCH_COMPILE and device_type in ('xpu', 'cuda'):
         dequantize_blocks = get_compiled_dequant(dequantize_blocks, device_type)
-    
-    blocks = dequantize_blocks(blocks, block_size, type_size, dtype)
-    return blocks.reshape(oshape)
+
+    # The PyTorch fallback materialises the whole weight at once. For a 5120x25600
+    # projection that is a ~1000 MiB transient on top of an already loaded text
+    # encoder, and it cannot be satisfied once the card is nearly full. Walk the
+    # block rows in slices instead: every dequantize_blocks_* implementation is
+    # row-independent, so the result is identical and the peak drops to one slice.
+    chunk_rows = _dequant_row_chunk(n_blocks, block_size, dtype, device_type)
+    if chunk_rows >= n_blocks:
+        blocks = dequantize_blocks(blocks, block_size, type_size, dtype)
+        return blocks.reshape(oshape)
+
+    out = torch.empty((n_blocks, block_size), dtype=dtype if dtype is not None else torch.float32, device=blocks.device)
+    for start in range(0, n_blocks, chunk_rows):
+        stop = min(start + chunk_rows, n_blocks)
+        out[start:stop] = dequantize_blocks(blocks[start:stop], block_size, type_size, dtype)
+    return out.reshape(oshape)
 
 def to_uint32(x):
     # no uint32 :(
