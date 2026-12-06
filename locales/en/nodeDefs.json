@@ -1,0 +1,222 @@
+{
+  "UnetLoaderGGUF": {
+    "display_name": "Unet Loader (GGUF)",
+    "description": "Loads a diffusion model (UNet) from a GGUF file. GGUF is a quantized format; weights are dequantized at load time, so VRAM use is lower than a full-precision model.",
+    "inputs": {
+      "unet_name": {
+        "name": "unet_name",
+        "tooltip": "GGUF model file to load."
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "MODEL",
+        "tooltip": "The loaded diffusion model."
+      }
+    }
+  },
+  "UnetLoaderGGUFAdvanced": {
+    "display_name": "Unet Loader (GGUF/Advanced)",
+    "description": "Loads a diffusion model from a GGUF file with control over the dequantization dtype, the patch dtype, and whether patches stay on device.",
+    "inputs": {
+      "unet_name": {
+        "name": "unet_name",
+        "tooltip": "GGUF model file to load."
+      },
+      "dequant_dtype": {
+        "name": "dequant_dtype",
+        "tooltip": "Precision of the dequantized weights. default follows the model's own dtype; bfloat16 saves VRAM, float32 is more precise."
+      },
+      "patch_dtype": {
+        "name": "patch_dtype",
+        "tooltip": "Precision used for temporary weights when applying patches such as LoRAs."
+      },
+      "patch_on_device": {
+        "name": "patch_on_device",
+        "tooltip": "Keep patch computation on the XPU/GPU. Disabling saves VRAM but is slower."
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "MODEL",
+        "tooltip": "The loaded diffusion model."
+      }
+    }
+  },
+  "CLIPLoaderGGUF": {
+    "display_name": "CLIPLoader (GGUF)",
+    "description": "Loads a text encoder from a GGUF file.",
+    "inputs": {
+      "clip_name": {
+        "name": "clip_name",
+        "tooltip": "GGUF text encoder file to load."
+      },
+      "type": {
+        "name": "type",
+        "tooltip": "Text encoder type; must match the model in use."
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "CLIP",
+        "tooltip": "The loaded text encoder."
+      }
+    }
+  },
+  "DualCLIPLoaderGGUF": {
+    "display_name": "DualCLIPLoader (GGUF)",
+    "description": "Loads two GGUF text encoders at once, such as SDXL's clip_l and clip_g.",
+    "inputs": {
+      "clip_name1": {
+        "name": "clip_name1",
+        "tooltip": "First GGUF text encoder."
+      },
+      "clip_name2": {
+        "name": "clip_name2",
+        "tooltip": "Second GGUF text encoder."
+      },
+      "type": {
+        "name": "type",
+        "tooltip": "Text encoder type; must match the model in use."
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "CLIP",
+        "tooltip": "The combined text encoder."
+      }
+    }
+  },
+  "TripleCLIPLoaderGGUF": {
+    "display_name": "TripleCLIPLoader (GGUF)",
+    "description": "Loads three GGUF text encoders at once, such as SD3's clip_l, clip_g and t5.",
+    "inputs": {
+      "clip_name1": {
+        "name": "clip_name1",
+        "tooltip": "First GGUF text encoder."
+      },
+      "clip_name2": {
+        "name": "clip_name2",
+        "tooltip": "Second GGUF text encoder."
+      },
+      "clip_name3": {
+        "name": "clip_name3",
+        "tooltip": "Third GGUF text encoder."
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "CLIP",
+        "tooltip": "The combined text encoder."
+      }
+    }
+  },
+  "QuadrupleCLIPLoaderGGUF": {
+    "display_name": "QuadrupleCLIPLoader (GGUF)",
+    "description": "Loads four GGUF text encoders at once.",
+    "inputs": {
+      "clip_name1": {
+        "name": "clip_name1",
+        "tooltip": "First GGUF text encoder."
+      },
+      "clip_name2": {
+        "name": "clip_name2",
+        "tooltip": "Second GGUF text encoder."
+      },
+      "clip_name3": {
+        "name": "clip_name3",
+        "tooltip": "Third GGUF text encoder."
+      },
+      "clip_name4": {
+        "name": "clip_name4",
+        "tooltip": "Fourth GGUF text encoder."
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "CLIP",
+        "tooltip": "The combined text encoder."
+      }
+    }
+  },
+  "MiniMaxH3ReferenceToVideoScopedGGUF": {
+    "display_name": "MiniMax H3 Reference to Video (Scoped GGUF)",
+    "description": "<Picture i> / <Video k> / <Audio j> reference conditioning for MiniMax H3. Use the same tags when prompting. Unlike the built-in node, the GGUF encoder is loaded only for encoding and released before sampling, and identical inputs reuse the previous conditioning cache.",
+    "inputs": {
+      "clip": {
+        "name": "clip",
+        "tooltip": "GGUF text encoder filename. The encoder is loaded only while this node encodes and is released before sampling."
+      },
+      "prompt": {
+        "name": "prompt",
+        "tooltip": "Prompt. Refer to references with <Picture i> / <Video k> / <Audio j>."
+      },
+      "width": {
+        "name": "width",
+        "tooltip": "Generation width."
+      },
+      "height": {
+        "name": "height",
+        "tooltip": "Generation height."
+      },
+      "length": {
+        "name": "length",
+        "tooltip": "Frame count at 24 fps (124 = ~5s, trained range is ~124-362)."
+      },
+      "ref_image_size": {
+        "name": "ref_image_size",
+        "tooltip": "Reference image sizing. 'match' scales each ref (down only, keeping aspect) to the generation's pixel area; 'max' uses the reference pipeline's 2048px short edge for best identity fidelity. Reference tokens ride through every sampling step, so 'max' can be several times slower."
+      },
+      "vae": {
+        "name": "vae",
+        "tooltip": "Video VAE. Without it reference images/videos only condition the text encoder."
+      },
+      "audio_vae": {
+        "name": "audio_vae",
+        "tooltip": "Audio VAE. Without it reference audio only conditions the text encoder."
+      },
+      "ref_images": {
+        "name": "ref_images",
+        "tooltip": "Group of reference images."
+      },
+      "ref_image": {
+        "name": "ref_image",
+        "tooltip": "Reference image (downscaled to 2048 short edge if larger, never upscaled)."
+      },
+      "ref_videos": {
+        "name": "ref_videos",
+        "tooltip": "Group of reference videos."
+      },
+      "ref_video": {
+        "name": "ref_video",
+        "tooltip": "Reference video frames at 24 fps (2-15s)."
+      },
+      "ref_video_audios": {
+        "name": "ref_video_audios",
+        "tooltip": "Group of reference video soundtracks."
+      },
+      "ref_video_audio": {
+        "name": "ref_video_audio",
+        "tooltip": "Soundtrack of the same-numbered reference video."
+      },
+      "ref_audios": {
+        "name": "ref_audios",
+        "tooltip": "Group of standalone reference audio."
+      },
+      "ref_audio": {
+        "name": "ref_audio",
+        "tooltip": "Standalone reference audio."
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "positive",
+        "tooltip": "Encoded conditioning."
+      },
+      "1": {
+        "name": "LATENT",
+        "tooltip": "Empty audio/video latent."
+      }
+    }
+  }
+}

@@ -1,0 +1,222 @@
+{
+  "UnetLoaderGGUF": {
+    "display_name": "Unet 加载器 (GGUF)",
+    "description": "从 GGUF 文件加载扩散模型（UNet）。GGUF 是量化格式，权重在加载时反量化，显存占用低于完整精度模型。",
+    "inputs": {
+      "unet_name": {
+        "name": "unet_name",
+        "tooltip": "要加载的 GGUF 模型文件名。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "MODEL",
+        "tooltip": "加载好的扩散模型。"
+      }
+    }
+  },
+  "UnetLoaderGGUFAdvanced": {
+    "display_name": "Unet 加载器 (GGUF/高级)",
+    "description": "从 GGUF 文件加载扩散模型，可指定反量化精度、补丁精度以及补丁是否留在设备上。",
+    "inputs": {
+      "unet_name": {
+        "name": "unet_name",
+        "tooltip": "要加载的 GGUF 模型文件名。"
+      },
+      "dequant_dtype": {
+        "name": "dequant_dtype",
+        "tooltip": "反量化后的权重精度。default 跟随模型原本的类型；bfloat16 更省显存，float32 更精确。"
+      },
+      "patch_dtype": {
+        "name": "patch_dtype",
+        "tooltip": "应用 LoRA 等补丁时的临时权重精度。"
+      },
+      "patch_on_device": {
+        "name": "patch_on_device",
+        "tooltip": "补丁计算是否留在 XPU/GPU 上。关闭可省显存但更慢。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "MODEL",
+        "tooltip": "加载好的扩散模型。"
+      }
+    }
+  },
+  "CLIPLoaderGGUF": {
+    "display_name": "CLIP 加载器 (GGUF)",
+    "description": "从 GGUF 文件加载文本编码器。",
+    "inputs": {
+      "clip_name": {
+        "name": "clip_name",
+        "tooltip": "要加载的 GGUF 文本编码器文件名。"
+      },
+      "type": {
+        "name": "type",
+        "tooltip": "文本编码器类型，需与所用模型匹配。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "CLIP",
+        "tooltip": "加载好的文本编码器。"
+      }
+    }
+  },
+  "DualCLIPLoaderGGUF": {
+    "display_name": "双 CLIP 加载器 (GGUF)",
+    "description": "同时加载两个 GGUF 文本编码器，例如 SDXL 的 clip_l 与 clip_g。",
+    "inputs": {
+      "clip_name1": {
+        "name": "clip_name1",
+        "tooltip": "第一个 GGUF 文本编码器。"
+      },
+      "clip_name2": {
+        "name": "clip_name2",
+        "tooltip": "第二个 GGUF 文本编码器。"
+      },
+      "type": {
+        "name": "type",
+        "tooltip": "文本编码器类型，需与所用模型匹配。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "CLIP",
+        "tooltip": "合并后的文本编码器。"
+      }
+    }
+  },
+  "TripleCLIPLoaderGGUF": {
+    "display_name": "三 CLIP 加载器 (GGUF)",
+    "description": "同时加载三个 GGUF 文本编码器，例如 SD3 的 clip_l、clip_g 与 t5。",
+    "inputs": {
+      "clip_name1": {
+        "name": "clip_name1",
+        "tooltip": "第一个 GGUF 文本编码器。"
+      },
+      "clip_name2": {
+        "name": "clip_name2",
+        "tooltip": "第二个 GGUF 文本编码器。"
+      },
+      "clip_name3": {
+        "name": "clip_name3",
+        "tooltip": "第三个 GGUF 文本编码器。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "CLIP",
+        "tooltip": "合并后的文本编码器。"
+      }
+    }
+  },
+  "QuadrupleCLIPLoaderGGUF": {
+    "display_name": "四 CLIP 加载器 (GGUF)",
+    "description": "同时加载四个 GGUF 文本编码器。",
+    "inputs": {
+      "clip_name1": {
+        "name": "clip_name1",
+        "tooltip": "第一个 GGUF 文本编码器。"
+      },
+      "clip_name2": {
+        "name": "clip_name2",
+        "tooltip": "第二个 GGUF 文本编码器。"
+      },
+      "clip_name3": {
+        "name": "clip_name3",
+        "tooltip": "第三个 GGUF 文本编码器。"
+      },
+      "clip_name4": {
+        "name": "clip_name4",
+        "tooltip": "第四个 GGUF 文本编码器。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "CLIP",
+        "tooltip": "合并后的文本编码器。"
+      }
+    }
+  },
+  "MiniMaxH3ReferenceToVideoScopedGGUF": {
+    "display_name": "MiniMax H3 参考转视频（Scoped GGUF）",
+    "description": "<Picture i> / <Video k> / <Audio j> 参考条件输入，适用于 MiniMax H3。提示词中使用相同的标签。与官方节点不同，GGUF 编码器只在编码时加载、采样前释放，且输入完全相同时会复用上一次的参考条件缓存。",
+    "inputs": {
+      "clip": {
+        "name": "clip",
+        "tooltip": "GGUF 文本编码器文件名。编码器仅在本节点编码时加载，采样前释放。"
+      },
+      "prompt": {
+        "name": "prompt",
+        "tooltip": "提示词。用 <Picture i> / <Video k> / <Audio j> 引用对应的参考素材。"
+      },
+      "width": {
+        "name": "width",
+        "tooltip": "生成宽度。"
+      },
+      "height": {
+        "name": "height",
+        "tooltip": "生成高度。"
+      },
+      "length": {
+        "name": "length",
+        "tooltip": "帧数，24 fps（124 约等于 5 秒，训练范围约 124-362）。"
+      },
+      "ref_image_size": {
+        "name": "ref_image_size",
+        "tooltip": "参考图缩放方式。match：按生成分辨率等比缩小（只缩不放）；max：使用参考管线 2048 短边，身份保真最好。参考 token 会参与每一步采样，max 可能慢数倍。"
+      },
+      "vae": {
+        "name": "vae",
+        "tooltip": "视频 VAE。不接则参考图/视频只影响文本编码器。"
+      },
+      "audio_vae": {
+        "name": "audio_vae",
+        "tooltip": "音频 VAE。不接则参考音频只影响文本编码器。"
+      },
+      "ref_images": {
+        "name": "ref_images",
+        "tooltip": "参考图片组。"
+      },
+      "ref_image": {
+        "name": "ref_image",
+        "tooltip": "参考图（超过 2048 短边会缩小，不会放大）。"
+      },
+      "ref_videos": {
+        "name": "ref_videos",
+        "tooltip": "参考视频组。"
+      },
+      "ref_video": {
+        "name": "ref_video",
+        "tooltip": "参考视频帧，24 fps（2-15 秒）。"
+      },
+      "ref_video_audios": {
+        "name": "ref_video_audios",
+        "tooltip": "参考视频音轨组。"
+      },
+      "ref_video_audio": {
+        "name": "ref_video_audio",
+        "tooltip": "与同编号参考视频配套的音轨。"
+      },
+      "ref_audios": {
+        "name": "ref_audios",
+        "tooltip": "独立参考音频组。"
+      },
+      "ref_audio": {
+        "name": "ref_audio",
+        "tooltip": "独立参考音频。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "positive",
+        "tooltip": "编码后的条件。"
+      },
+      "1": {
+        "name": "LATENT",
+        "tooltip": "空的音视频潜变量。"
+      }
+    }
+  }
+}
