@@ -39,3 +39,18 @@ def _blocks(qtype, *, count=6, seed=20261207):
 
 def _reference(blocks, qtype):
     return gguf.quants.dequantize(blocks, qtype).astype(np.float32).reshape(blocks.shape[0], -1)
+
+@pytest.mark.parametrize("name", IQ_CASES)
+def test_iq_quants_match_gguf_reference(name):
+    qtype = getattr(gguf.GGMLQuantizationType, name)
+    blocks, block_size, type_size = _blocks(qtype)
+    actual = dequant.dequantize_functions[qtype](
+        torch.from_numpy(blocks), block_size, type_size, torch.float32
+    ).numpy()
+    np.testing.assert_allclose(actual, _reference(blocks, qtype), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("name", IQ_CASES)
+def test_iq_quants_route_through_torch_kernels(name):
+    qtype = getattr(gguf.GGMLQuantizationType, name)
+    assert qtype in dequant.dequantize_functions

@@ -5,6 +5,7 @@ import platform
 from contextlib import nullcontext
 
 import gguf
+import numpy as np
 import torch
 from tqdm import tqdm
 
@@ -460,6 +461,10 @@ def get_compiled_dequant(func, device_type):
 USE_XPU_SYCL_KERNELS = os.environ.get("COMFYUI_GGUF_XPU_SYCL", "1").strip().lower() not in ("0", "false", "no", "off")
 _XPU_SYCL_QTYPES = frozenset({
     gguf.GGMLQuantizationType.IQ4_XS,
+    gguf.GGMLQuantizationType.Q5_0,
+    gguf.GGMLQuantizationType.Q5_1,
+    gguf.GGMLQuantizationType.Q2_K,
+    gguf.GGMLQuantizationType.Q3_K,
     gguf.GGMLQuantizationType.Q5_K,
     gguf.GGMLQuantizationType.Q4_K,
     gguf.GGMLQuantizationType.Q6_K,
@@ -616,7 +621,7 @@ def dequantize_tensor(tensor, dtype=None, dequant_dtype=None):
         # this is incredibly slow
         tqdm.write(f"Falling back to numpy dequant for qtype: {getattr(qtype, 'name', repr(qtype))}")
         new = gguf.quants.dequantize(tensor.cpu().numpy(), qtype)
-        return torch.from_numpy(new).to(tensor.device, dtype=dtype)
+        return torch.from_numpy(new).to(tensor.device, dtype=dtype).reshape(oshape)
 
 
 # ============================================================================
@@ -1062,6 +1067,145 @@ def dequantize_blocks_IQ4_XS(blocks, block_size, type_size, dtype=None):
 
     return (dl * qs).reshape((n_blocks, -1))
 
+# IQ2 / IQ3 quants
+# Each of these stores a sign index and a grid index per 32-value group; the grid
+# tables and the packed sign byte come straight from gguf so they cannot drift.
+_IQ_SIGNS = torch.tensor(list(gguf.quants.IQ2_XXS.ksigns), dtype=torch.uint8)
+_IQ_GRIDS = {}
+
+def _iq_grid(qtype, device, dtype):
+    key = (qtype, device)
+    grid = _IQ_GRIDS.get(key)
+    if grid is None:
+        table = getattr(gguf.quants, qtype.name)
+        table.init_grid()
+        grid = torch.from_numpy(np.asarray(table.grid)).reshape(-1, table.grid_shape[1]).to(device)
+        _IQ_GRIDS[key] = grid
+    return grid.to(dtype)
+
+def _le8(x):
+    return x.view(torch.uint8).to(torch.int32)
+
+def _le16(x):
+    x = x.view(torch.uint8).to(torch.int32)
+    return x[..., 0] | (x[..., 1] << 8)
+
+def _le32(x):
+    x = x.view(torch.uint8).to(torch.int64)
+    return x[..., 0] | (x[..., 1] << 8) | (x[..., 2] << 16) | (x[..., 3] << 24)
+
+def _le_nibbles(x, shifts):
+    x = x.view(torch.uint8).reshape(x.shape[0], -1, 1).to(torch.int32)
+    return ((x >> torch.tensor(shifts, device=x.device, dtype=torch.int32)) & 0x0F).reshape(x.shape[0], -1)
+
+def _iq_signs(index, device):
+    # ksigns[index] is one byte holding eight +-1 signs.
+    packed = _IQ_SIGNS.to(device)[index].to(torch.int32)
+    bits = (packed.unsqueeze(-1) >> torch.tensor([i for i in range(8)], device=device, dtype=torch.int32)) & 1
+    return 1 - 2 * bits
+
+def _sign_byte(x, device):
+    bits = (x.view(torch.uint8).reshape(x.shape[0], -1, 1).to(torch.int32) >> torch.tensor([i for i in range(8)], device=device, dtype=torch.int32)) & 1
+    return 1 - 2 * bits
+
+def dequantize_blocks_IQ2_XXS(blocks, block_size, type_size, dtype=None):
+    n_blocks = blocks.shape[0]
+
+    d, qs = split_block_dims(blocks, 2)
+    d = d.view(torch.float16).to(dtype)
+    qs = qs.view(torch.uint8).reshape((n_blocks, QK_K // 32, 8))
+    qs_lo, qs_hi = qs[..., :4], _le32(qs[..., 4:])
+
+    db = (d * (0.5 + (qs_hi >> 28).to(dtype)) * 0.25).reshape((n_blocks, -1, 1, 1))
+    shift = torch.tensor([0, 7, 14, 21], device=d.device, dtype=torch.int64)
+    signs = _iq_signs((qs_hi.unsqueeze(-1) >> shift) & 0x7F, d.device)
+
+    grid = _iq_grid(gguf.GGMLQuantizationType.IQ2_XXS, d.device, dtype)
+    grid = grid[qs_lo.reshape((n_blocks, -1)).to(torch.int64)]
+
+    return (db * grid.reshape((n_blocks, -1, 4, 8)) * signs).reshape((n_blocks, QK_K))
+
+def dequantize_blocks_IQ3_XXS(blocks, block_size, type_size, dtype=None):
+    n_blocks = blocks.shape[0]
+
+    d, qs, scales = split_block_dims(blocks, 2, QK_K // 4)
+    d = d.view(torch.float16).to(dtype)
+    scales = _le32(scales.view(torch.uint8).reshape((n_blocks, QK_K // 32, 4)))
+
+    db = (d * (0.5 + (scales >> 28).to(dtype)) * 0.5).reshape((n_blocks, -1, 1, 1))
+    shift = torch.tensor([0, 7, 14, 21], device=d.device, dtype=torch.int64)
+    signs = _iq_signs((scales.unsqueeze(-1) >> shift) & 0x7F, d.device)
+
+    grid = _iq_grid(gguf.GGMLQuantizationType.IQ3_XXS, d.device, dtype)
+    grid = grid[qs.view(torch.uint8).to(torch.int64)]
+
+    return (db * grid.reshape((n_blocks, -1, 4, 8)) * signs).reshape((n_blocks, QK_K))
+
+def dequantize_blocks_IQ2_XS(blocks, block_size, type_size, dtype=None):
+    n_blocks = blocks.shape[0]
+
+    d, qs, scales = split_block_dims(blocks, 2, 2 * QK_K // 8)
+    d = d.view(torch.float16).to(dtype)
+    qs = _le16(qs.view(torch.uint8).reshape((n_blocks, 2 * QK_K // 16, 2)))
+
+    db = (d * (0.5 + _le_nibbles(scales, [0, 4]).to(dtype)) * 0.25).reshape((n_blocks, -1, 1, 1))
+    signs = _iq_signs(qs >> 9, d.device).reshape((n_blocks, -1, 2, 8))
+
+    grid = _iq_grid(gguf.GGMLQuantizationType.IQ2_XS, d.device, dtype)
+    grid = grid[(qs & 511).to(torch.int64)]
+
+    return (db * grid.reshape((n_blocks, -1, 2, 8)) * signs).reshape((n_blocks, QK_K))
+
+def dequantize_blocks_IQ2_S(blocks, block_size, type_size, dtype=None):
+    n_blocks = blocks.shape[0]
+
+    d, qs, signs, qh, scales = split_block_dims(blocks, 2, QK_K // 8, QK_K // 8, QK_K // 32)
+    d = d.view(torch.float16).to(dtype)
+
+    db = (d * (0.5 + _le_nibbles(scales, [0, 4]).to(dtype)) * 0.25).reshape((n_blocks, -1, 1, 1))
+    signs = _sign_byte(signs, d.device).reshape((n_blocks, -1, 2, 8))
+    qh = ((qh.view(torch.uint8).reshape((n_blocks, QK_K // 32, 1)).to(torch.int32) >> torch.tensor([0, 2, 4, 6], device=d.device, dtype=torch.int32)) & 0x03).reshape((n_blocks, -1))
+    qs = _le8(qs) | (qh << 8)
+
+    grid = _iq_grid(gguf.GGMLQuantizationType.IQ2_S, d.device, dtype)
+    grid = grid[qs.to(torch.int64)]
+
+    return (db * grid.reshape((n_blocks, -1, 2, 8)) * signs).reshape((n_blocks, QK_K))
+
+def dequantize_blocks_IQ3_S(blocks, block_size, type_size, dtype=None):
+    n_blocks = blocks.shape[0]
+
+    d, qs, qh, signs, scales = split_block_dims(blocks, 2, QK_K // 4, QK_K // 32, QK_K // 8)
+    d = d.view(torch.float16).to(dtype)
+
+    db = (d * (1 + 2 * _le_nibbles(scales, [0, 4]).to(dtype))).reshape((n_blocks, -1, 1, 1))
+    signs = _sign_byte(signs, d.device).reshape((n_blocks, -1, 4, 8))
+    qh = qh.view(torch.uint8).reshape((n_blocks, QK_K // 32, 1)).to(torch.int32)
+    qh = ((qh >> torch.arange(8, device=d.device, dtype=torch.int32)).reshape((n_blocks, -1))) & 1
+    qs = _le8(qs) | (qh << 8)
+
+    grid = _iq_grid(gguf.GGMLQuantizationType.IQ3_S, d.device, dtype)
+    grid = grid[qs.to(torch.int64)]
+
+    return (db * grid.reshape((n_blocks, -1, 4, 8)) * signs).reshape((n_blocks, QK_K))
+
+def dequantize_blocks_IQ1_S(blocks, block_size, type_size, dtype=None):
+    n_blocks = blocks.shape[0]
+
+    d, qs, qh = split_block_dims(blocks, 2, QK_K // 8)
+    d = d.view(torch.float16).to(dtype)
+    qh = _le16(qh.view(torch.uint8).reshape((n_blocks, QK_K // 32, 2)))
+
+    dl = (d * (2 * ((qh >> 12) & 7) + 1).to(dtype)).reshape((n_blocks, -1, 1, 1))
+    delta = torch.where((qh & 0x8000) == 0, 0.125, -0.125).to(dtype).reshape((n_blocks, -1, 1, 1))
+    qhl = ((qh.reshape((n_blocks, QK_K // 32, 1)) >> torch.tensor([0, 3, 6, 9], device=d.device, dtype=torch.int64)) & 7).reshape((n_blocks, -1))
+    qs = qs.view(torch.uint8).to(torch.int32) | (qhl.to(torch.int32) << 8)
+
+    grid = _iq_grid(gguf.GGMLQuantizationType.IQ1_S, d.device, dtype)
+    grid = grid[qs.to(torch.int64)]
+
+    return (dl * (grid.reshape((n_blocks, -1, 4, 8)) + delta)).reshape((n_blocks, QK_K))
+
 dequantize_functions = {
     gguf.GGMLQuantizationType.BF16: dequantize_blocks_BF16,
     gguf.GGMLQuantizationType.Q8_0: dequantize_blocks_Q8_0,
@@ -1076,4 +1220,10 @@ dequantize_functions = {
     gguf.GGMLQuantizationType.Q2_K: dequantize_blocks_Q2_K,
     gguf.GGMLQuantizationType.IQ4_NL: dequantize_blocks_IQ4_NL,
     gguf.GGMLQuantizationType.IQ4_XS: dequantize_blocks_IQ4_XS,
+    gguf.GGMLQuantizationType.IQ2_XXS: dequantize_blocks_IQ2_XXS,
+    gguf.GGMLQuantizationType.IQ2_XS: dequantize_blocks_IQ2_XS,
+    gguf.GGMLQuantizationType.IQ2_S: dequantize_blocks_IQ2_S,
+    gguf.GGMLQuantizationType.IQ3_XXS: dequantize_blocks_IQ3_XXS,
+    gguf.GGMLQuantizationType.IQ3_S: dequantize_blocks_IQ3_S,
+    gguf.GGMLQuantizationType.IQ1_S: dequantize_blocks_IQ1_S,
 }
