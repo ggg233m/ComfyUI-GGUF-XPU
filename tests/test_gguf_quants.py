@@ -37,6 +37,11 @@ def _blocks(qtype, *, count=6, seed=20261207):
     return blocks, block_size, type_size
 
 
+def _bf16_bytes(values):
+    bits = np.asarray(values, dtype=np.float32).view(np.uint32)
+    return (bits >> 16).astype(np.uint16).view(np.uint8)
+
+
 def _reference(blocks, qtype):
     return gguf.quants.dequantize(blocks, qtype).astype(np.float32).reshape(blocks.shape[0], -1)
 
@@ -119,7 +124,7 @@ def test_image_arch_list_tracks_comfy_registry():
 
 # Q5_0/Q5_1/Q2_K/Q3_K gained native SYCL kernels; check they agree bit for bit
 # with the torch implementations that were verified against gguf itself.
-SYCL_CASES = ("Q5_0", "Q5_1", "Q2_K", "Q3_K")
+SYCL_CASES = ("Q5_0", "Q5_1", "Q2_K", "Q3_K", "BF16")
 
 
 def _sycl_op():
@@ -152,3 +157,21 @@ def test_sycl_route_is_registered_for_new_types(name):
     # dequantize() only reaches the kernel when the type is in both allow-lists.
     qtype = getattr(gguf.GGMLQuantizationType, name)
     assert qtype in dequant._XPU_SYCL_QTYPES
+
+def test_bf16_sycl_matches_reference_at_odd_sizes():
+    # BF16 reports block_size 1, so the kernel walks values rather than blocks;
+    # cover lengths that do not divide the 256-value work-group stride.
+    op = _sycl_op()
+    qtype = gguf.GGMLQuantizationType.BF16
+    _, type_size = gguf.GGML_QUANT_SIZES[qtype]
+    rng = np.random.default_rng(3)
+    for count in (1, 3, 31, 33, 127, 1000, 4097):
+        # Real bf16 values, not random bytes: arbitrary bit patterns include
+        # NaNs, and NaN payloads are not preserved by equal().
+        values = rng.standard_normal(count).astype(np.float32)
+        blocks = _bf16_bytes(values).reshape(count, type_size)
+        expected = dequant.dequantize_functions[qtype](
+            torch.from_numpy(blocks), 1, type_size, torch.float32
+        )
+        actual = op(torch.from_numpy(blocks).to("xpu"), int(qtype), torch.float32).cpu()
+        assert torch.equal(actual, expected), count

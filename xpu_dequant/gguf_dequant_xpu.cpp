@@ -25,6 +25,7 @@ constexpr int64_t GGML_TYPE_Q5_1   = 7;
 constexpr int64_t GGML_TYPE_Q8_0   = 8;
 constexpr int64_t GGML_TYPE_Q2_K   = 10;
 constexpr int64_t GGML_TYPE_Q3_K   = 11;
+constexpr int64_t GGML_TYPE_BF16   = 30;
 constexpr int64_t GGML_TYPE_Q4_K   = 12;
 constexpr int64_t GGML_TYPE_Q5_K   = 13;
 constexpr int64_t GGML_TYPE_Q6_K   = 14;
@@ -76,6 +77,8 @@ template <typename OutT> struct DequantQ50Kernel;
 template <typename OutT> struct DequantQ51Kernel;
 template <typename OutT> struct DequantQ2KKernel;
 template <typename OutT> struct DequantQ3KKernel;
+template <typename OutT> struct DequantBF16Kernel;
+template <typename OutT> struct DequantBF16Kernel;
 
 // ---------------------------------------------------------------------------
 // IQ4_XS: 256 elements / 136 bytes per block.
@@ -595,6 +598,48 @@ void launch_q3_k(const uint8_t* src, OutT* dst, int64_t nBlocks,
         });
   });
 }
+// ---------------------------------------------------------------------------
+// BF16: one 16-bit value per "block"; gguf reports block_size 1, type_size 2.
+// Geometry: pairs of bf16 are loaded as one u32 and widened to fp32.
+// SG=16, WG=128 -> 8 sub-groups, each handling 32 values per iteration.
+// ---------------------------------------------------------------------------
+template <typename OutT>
+void launch_bf16(const uint8_t* src, OutT* dst, int64_t nBlocks,
+                 sycl::queue& q) {
+  constexpr int SG = 16;
+  constexpr int WG = 128;
+  constexpr int kValuesPerGroup = 32;
+  constexpr int kValuesPerWG = (WG / SG) * kValuesPerGroup;
+  const int64_t nValues = nBlocks;
+  const int64_t nGroups = (nValues + kValuesPerWG - 1) / kValuesPerWG;
+  const int64_t launchGroups = nGroups < kMaxGroups ? nGroups : kMaxGroups;
+  const size_t globalSize = static_cast<size_t>(launchGroups) * WG;
+  q.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for<DequantBF16Kernel<OutT>>(
+        sycl::nd_range<1>(sycl::range<1>(globalSize), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+          const int lid = static_cast<int>(item.get_local_linear_id());
+          const int sub = lid >> 4;
+          const int lane = lid & 15;
+          for (int64_t g = static_cast<int64_t>(item.get_group_linear_id());
+               g < nGroups; g += launchGroups) {
+            const int64_t base = g * kValuesPerWG + sub * kValuesPerGroup;
+            if (base >= nValues) continue;
+            const int64_t remaining = nValues - base;
+            const int count = remaining < kValuesPerGroup ? static_cast<int>(remaining) : kValuesPerGroup;
+            OutT* out = dst + base;
+            // Two bf16 share a u32; widening is a 16-bit left shift.
+            for (int p = lane; p < count; p += SG) {
+              const int64_t idx = base + p;
+              const uint32_t word = load_u32_le(src + (idx >> 1) * 4);
+              const uint32_t bits = (idx & 1) ? (word >> 16) : (word & 0xFFFFu);
+              out[p] = cast_out<OutT>(sycl::bit_cast<float>(bits << 16));
+            }
+          }
+        });
+  });
+}
+
 template <typename OutT>
 void dispatch_qtype(int64_t qtype, const uint8_t* src, OutT* dst,
                     int64_t nBlocks, sycl::queue& q) {
@@ -611,6 +656,7 @@ void dispatch_qtype(int64_t qtype, const uint8_t* src, OutT* dst,
     case GGML_TYPE_Q5_1:   launch_q5_1<OutT>(src, dst, nBlocks, q);   break;
     case GGML_TYPE_Q2_K:   launch_q2_k<OutT>(src, dst, nBlocks, q);   break;
     case GGML_TYPE_Q3_K:   launch_q3_k<OutT>(src, dst, nBlocks, q);   break;
+    case GGML_TYPE_BF16:   launch_bf16<OutT>(src, dst, nBlocks, q);   break;
     default:
       TORCH_CHECK(false, "comfyui_gguf_xpu: unsupported qtype ", qtype);
   }
@@ -637,6 +683,7 @@ at::Tensor dequantize_xpu(const at::Tensor& blocks, int64_t qtype,
     case GGML_TYPE_Q5_1:   blockSize = 32;  expectedTypeSize = 24;  break;
     case GGML_TYPE_Q2_K:   blockSize = 256; expectedTypeSize = 84;  break;
     case GGML_TYPE_Q3_K:   blockSize = 256; expectedTypeSize = 110; break;
+    case GGML_TYPE_BF16:   blockSize = 1;   expectedTypeSize = 2;   break;
     default:
       TORCH_CHECK(false, "comfyui_gguf_xpu: unsupported qtype ", qtype);
   }

@@ -472,6 +472,7 @@ _XPU_SYCL_QTYPES = frozenset({
     gguf.GGMLQuantizationType.Q4_0,
     gguf.GGMLQuantizationType.Q4_1,
     gguf.GGMLQuantizationType.IQ4_NL,
+    gguf.GGMLQuantizationType.BF16,
 })
 _XPU_SYCL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _XPU_SYCL_OP = None
