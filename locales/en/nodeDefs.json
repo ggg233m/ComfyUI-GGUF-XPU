@@ -218,5 +218,25 @@
         "tooltip": "Empty audio/video latent."
       }
     }
+  },
+  "UnloadTextEncoderGGUF": {
+    "display_name": "Unload Text Encoder (GGUF)",
+    "description": "Releases a loaded GGUF text encoder to reclaim VRAM (and optionally RAM). The default mode reloads transparently on the next encode; aggressive mode drops the weights entirely, after which the CLIP cannot be used.",
+    "inputs": {
+      "clip": {
+        "name": "clip",
+        "tooltip": "The GGUF text encoder to release."
+      },
+      "aggressive": {
+        "name": "aggressive",
+        "tooltip": "Also drop the CLIP reference so the weights leave RAM. The clip cannot be used afterwards and the output is None; if another branch still holds it, this raises instead of leaving them a detached encoder."
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "clip",
+        "tooltip": "Passed through unchanged, so it can feed further nodes. None in aggressive mode."
+      }
+    }
   }
 }

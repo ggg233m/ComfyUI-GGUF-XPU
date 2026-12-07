@@ -218,5 +218,25 @@
         "tooltip": "空的音视频潜变量。"
       }
     }
+  },
+  "UnloadTextEncoderGGUF": {
+    "display_name": "卸载文本编码器 (GGUF)",
+    "description": "释放已加载的 GGUF 文本编码器以回收显存（可选一并回收内存）。不激进模式下次编码时会自动重新加载；激进模式会彻底丢弃权重，此后该 CLIP 不可再用。",
+    "inputs": {
+      "clip": {
+        "name": "clip",
+        "tooltip": "要释放的 GGUF 文本编码器。"
+      },
+      "aggressive": {
+        "name": "aggressive",
+        "tooltip": "一并丢弃 CLIP 引用，让权重离开内存。此后该 CLIP 不可再用，输出为 None；若还有其他分支引用它，会直接报错而不是留下失效的编码器。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "clip",
+        "tooltip": "非激进模式下原样返回，可继续连接；激进模式下为 None。"
+      }
+    }
   }
 }
