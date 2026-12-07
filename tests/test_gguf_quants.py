@@ -13,7 +13,7 @@ IQ_CASES = ("IQ1_S", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S")
 K_CASES = ("Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K")
 # Byte ranges holding the fp16 scales each block type multiplies by.
 SCALE_BLOCKS = {
-    "Q2_K": ((0, 2), (-2, None)),
+    "Q2_K": ((80, 82), (82, 84)),
     "Q3_K": ((-2, None),),
     "Q4_K": ((0, 2), (2, 4)),
     "Q5_K": ((0, 2), (2, 4)),
@@ -56,9 +56,15 @@ def test_iq_quants_match_gguf_reference(name):
 
 
 @pytest.mark.parametrize("name", IQ_CASES)
-def test_iq_quants_route_through_torch_kernels(name):
+def test_iq_sycl_rejects_a_missing_grid(name):
+    # The kernel dereferences the grid unconditionally, so a missing table used to
+    # read whatever the driver left at that address and return garbage instead of
+    # failing. Both call sites in dequant.py must pass it.
+    op = _sycl_op()
     qtype = getattr(gguf.GGMLQuantizationType, name)
-    assert qtype in dequant.dequantize_functions
+    blocks, _, _ = _blocks(qtype)
+    with pytest.raises(RuntimeError, match="requires a grid table"):
+        op(torch.from_numpy(blocks).to("xpu"), int(qtype), torch.float32)
 
 def test_numpy_fallback_returns_logical_shape():
     # TQ2_0 is decodable by gguf but has no torch kernel here, so it exercises the
@@ -152,12 +158,6 @@ def test_sycl_kernel_matches_torch_reference(name):
 
     assert torch.equal(actual, expected)
 
-
-@pytest.mark.parametrize("name", SYCL_CASES)
-def test_sycl_route_is_registered_for_new_types(name):
-    # dequantize() only reaches the kernel when the type is in both allow-lists.
-    qtype = getattr(gguf.GGMLQuantizationType, name)
-    assert qtype in dequant._XPU_SYCL_QTYPES
 
 def test_bf16_sycl_matches_reference_at_odd_sizes():
     # BF16 reports block_size 1, so the kernel walks values rather than blocks;

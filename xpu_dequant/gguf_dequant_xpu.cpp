@@ -902,6 +902,7 @@ at::Tensor dequantize_xpu(const at::Tensor& blocks, int64_t qtype,
 
   int64_t blockSize = 0;
   int64_t expectedTypeSize = 0;
+  int64_t gridWidth = 0;  // values per grid row, for the IQ tables
   switch (qtype) {
     case GGML_TYPE_IQ4_XS: blockSize = 256; expectedTypeSize = 136; break;
     case GGML_TYPE_Q5_K:   blockSize = 256; expectedTypeSize = 176; break;
@@ -916,12 +917,12 @@ at::Tensor dequantize_xpu(const at::Tensor& blocks, int64_t qtype,
     case GGML_TYPE_Q2_K:   blockSize = 256; expectedTypeSize = 84;  break;
     case GGML_TYPE_Q3_K:   blockSize = 256; expectedTypeSize = 110; break;
     case GGML_TYPE_BF16:   blockSize = 1;   expectedTypeSize = 2;   break;
-    case GGML_TYPE_IQ2_XXS: blockSize = 256; expectedTypeSize = 66;  break;
-    case GGML_TYPE_IQ2_XS:  blockSize = 256; expectedTypeSize = 74;  break;
-    case GGML_TYPE_IQ2_S:   blockSize = 256; expectedTypeSize = 82;  break;
-    case GGML_TYPE_IQ3_XXS: blockSize = 256; expectedTypeSize = 98;  break;
-    case GGML_TYPE_IQ3_S:   blockSize = 256; expectedTypeSize = 110; break;
-    case GGML_TYPE_IQ1_S:   blockSize = 256; expectedTypeSize = 50;  break;
+    case GGML_TYPE_IQ2_XXS: blockSize = 256; expectedTypeSize = 66;  gridWidth = 8; break;
+    case GGML_TYPE_IQ2_XS:  blockSize = 256; expectedTypeSize = 74;  gridWidth = 8; break;
+    case GGML_TYPE_IQ2_S:   blockSize = 256; expectedTypeSize = 82;  gridWidth = 8; break;
+    case GGML_TYPE_IQ3_XXS: blockSize = 256; expectedTypeSize = 98;  gridWidth = 4; break;
+    case GGML_TYPE_IQ3_S:   blockSize = 256; expectedTypeSize = 110; gridWidth = 4; break;
+    case GGML_TYPE_IQ1_S:   blockSize = 256; expectedTypeSize = 50;  gridWidth = 8; break;
     default:
       TORCH_CHECK(false, "comfyui_gguf_xpu: unsupported qtype ", qtype);
   }
@@ -934,6 +935,18 @@ at::Tensor dequantize_xpu(const at::Tensor& blocks, int64_t qtype,
   auto out = at::empty({nBlocks, blockSize}, blocks.options().dtype(outDtype));
   if (nBlocks == 0) return out;
 
+  // The IQ kernels dereference the grid table unconditionally, so a missing or
+  // mismatched table must fail loudly rather than index into whatever is there.
+  const bool needsGrid = qtype == GGML_TYPE_IQ2_XXS || qtype == GGML_TYPE_IQ2_XS ||
+                         qtype == GGML_TYPE_IQ2_S || qtype == GGML_TYPE_IQ3_XXS ||
+                         qtype == GGML_TYPE_IQ3_S || qtype == GGML_TYPE_IQ1_S;
+  if (needsGrid) {
+    TORCH_CHECK(grid.has_value(), "comfyui_gguf_xpu: IQ dequant requires a grid table");
+    TORCH_CHECK(grid->device().is_xpu(), "grid must be on XPU");
+    TORCH_CHECK(grid->scalar_type() == at::kFloat, "grid must be float32");
+    TORCH_CHECK(grid->dim() == 2 && grid->size(1) == gridWidth,
+                "grid must be [N, ", gridWidth, "], got ", grid->sizes());
+  }
   const float* gridPtr = grid.has_value() ? grid->data_ptr<float>() : nullptr;
   const uint8_t* src = srcTensor.data_ptr<uint8_t>();
   auto& q = c10::xpu::getCurrentXPUStream(blocks.device().index()).queue();
