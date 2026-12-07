@@ -166,12 +166,16 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-# xpu_dequant build products: the sources are tracked, the binaries are rebuilt
-# per machine with xpu_dequant/build_xpu_dequant.bat
-xpu_dequant/*.pyd
+# xpu_dequant ships two prebuilt kernels so a clone works without oneAPI:
+#   gguf_dequant_xpu_dg2.pyd     AOT for Arc A-series (~9 ms startup)
+#   gguf_dequant_xpu_spir64.pyd  SPIR-V, JIT at runtime, any Intel GPU
+# Rebuild both with xpu_dequant/build_xpu_dequant.bat.
+#
+# *.py[cod] above matches .pyd too, so the two shipped kernels need an explicit
+# un-ignore. Intermediates (.obj/.lib/.exp) stay out of the tree.
+xpu_dequant/*.obj
 xpu_dequant/*.lib
 xpu_dequant/*.exp
-xpu_dequant/*.obj
 
 # Local backups made while editing (keep them outside the repo)
 *.bak
@@ -180,3 +184,9 @@ xpu_dequant/*.obj
 *.orig_*
 *.rej
 *.old
+
+
+# Must stay last: *.py[cod] earlier in this file matches .pyd as well, and
+# git honours the last matching rule, so these un-ignores have to come after it.
+!xpu_dequant/gguf_dequant_xpu_dg2.pyd
+!xpu_dequant/gguf_dequant_xpu_spir64.pyd

@@ -471,8 +471,39 @@ _XPU_SYCL_QTYPES = frozenset({
 _XPU_SYCL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _XPU_SYCL_OP = None
 _XPU_SYCL_TRIED = False
-_XPU_SYCL_LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xpu_dequant", "gguf_dequant_xpu.pyd")
+_XPU_SYCL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xpu_dequant")
+# Two builds of the same kernel. The DG2 one is AOT-compiled for Xe-HPG and starts
+# in ~9 ms; the SPIR-V one JIT-compiles at runtime (~590 ms once) but runs on any
+# Intel GPU. They register the same torch op, so exactly one may be loaded per
+# process - the loader below picks one and stops.
+_XPU_SYCL_LIB_DG2 = os.path.join(_XPU_SYCL_DIR, "gguf_dequant_xpu_dg2.pyd")
+_XPU_SYCL_LIB_SPIR64 = os.path.join(_XPU_SYCL_DIR, "gguf_dequant_xpu_spir64.pyd")
+# Xe-HPG / DG2 parts that the AOT build targets.
+_XPU_DG2_DEVICE_HINTS = ("a770", "a750", "a580", "a380", "a310", "arc(tm) a")
 _XPU_SYCL_CPU_STREAM_MIN_ELEMS = 16 * 1024 * 1024  # Stream large CPU tensors (e.g. token_embd) via XPU
+
+
+def _is_dg2_device() -> bool:
+    """Whether the active XPU looks like an Xe-HPG part the AOT build targets."""
+    try:
+        name = torch.xpu.get_device_name(0).lower()
+    except Exception:
+        return False
+    return any(hint in name for hint in _XPU_DG2_DEVICE_HINTS)
+
+
+def _try_load_xpu_sycl(lib_path: str):
+    """Load one kernel build and return its op, or None if it will not load."""
+    if not os.path.isfile(lib_path):
+        return None
+    try:
+        torch.ops.load_library(lib_path)
+    except Exception as exc:
+        # A stale or foreign-architecture build must not abort startup: the other
+        # variant, or the CPU path, still works.
+        logging.debug("ComfyUI-GGUF: %s did not load: %s", os.path.basename(lib_path), exc)
+        return None
+    return getattr(getattr(torch.ops, "comfyui_gguf_xpu", None), "dequantize", None)
 
 
 def _get_xpu_sycl_op():
@@ -482,16 +513,31 @@ def _get_xpu_sycl_op():
     if _XPU_SYCL_TRIED:
         return _XPU_SYCL_OP
     _XPU_SYCL_TRIED = True
-    try:
-        if os.path.isfile(_XPU_SYCL_LIB) and hasattr(torch, "xpu") and torch.xpu.is_available():
-            torch.ops.load_library(_XPU_SYCL_LIB)
-            op = getattr(getattr(torch.ops, "comfyui_gguf_xpu", None), "dequantize", None)
-            if op is not None:
-                _XPU_SYCL_OP = op
-                logging.info("ComfyUI-GGUF: Loaded native SYCL XPU dequant kernels (%s)", _XPU_SYCL_LIB)
-    except Exception as exc:
-        logging.warning("ComfyUI-GGUF: Failed to load native SYCL XPU dequant kernels: %s", exc)
-        _XPU_SYCL_OP = None
+    if not (hasattr(torch, "xpu") and torch.xpu.is_available()):
+        return None
+
+    # Both builds register the same op, so load exactly one: prefer the AOT build
+    # on the hardware it targets, then fall back to SPIR-V, which JIT-compiles for
+    # whatever GPU is actually present.
+    candidates = []
+    if _is_dg2_device():
+        candidates.append(_XPU_SYCL_LIB_DG2)
+    candidates.append(_XPU_SYCL_LIB_SPIR64)
+    if not _is_dg2_device():
+        candidates.append(_XPU_SYCL_LIB_DG2)
+
+    for lib_path in candidates:
+        op = _try_load_xpu_sycl(lib_path)
+        if op is None:
+            continue
+        _XPU_SYCL_OP = op
+        logging.info("ComfyUI-GGUF: loaded native SYCL GGUF dequant (%s)", os.path.basename(lib_path))
+        return _XPU_SYCL_OP
+
+    logging.warning(
+        "ComfyUI-GGUF: no native SYCL GGUF dequant kernel loaded; using the CPU path"
+    )
+    _XPU_SYCL_OP = None
     return _XPU_SYCL_OP
 
 
