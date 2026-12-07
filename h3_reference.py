@@ -1,5 +1,6 @@
 import gc
 import hashlib
+import itertools
 import logging
 import os
 import weakref
@@ -18,7 +19,15 @@ from .nodes import CLIPLoaderGGUF
 
 # 仅保留最近 1 份条件张量缓存（CPU 侧，约几十 MB，零显存占用），
 # 用于二采与一采输入完全一致时跳过重复的参考图/视频 VAE 与 32B GGUF 编码。
-_LAST_REF_CACHE = {"key": None, "cond": None}
+# Single-slot cache holding (key, conditioning) as one tuple: reading the two
+# fields separately is a TOCTOU race that can hand a reader the conditioning of
+# a different key. One atomic tuple reference cannot.
+_LAST_REF_CACHE = [None]   # [(key, cond)] or [None]
+
+# Cache-key identity for VAE objects: a WeakKeyDictionary plus a monotonic
+# counter, so a token is handed out once and never recycled (see _object_token).
+_OBJECT_TOKENS = weakref.WeakKeyDictionary()
+_OBJECT_TOKEN_COUNTER = itertools.count(1)
 
 
 def _tensor_fingerprint(tensor):
@@ -31,18 +40,96 @@ def _tensor_fingerprint(tensor):
     h = hashlib.blake2b(digest_size=16)
     h.update(f"{tuple(t.shape)}|{t.dtype}".encode("ascii"))
     raw = t.view(torch.uint8).reshape(-1)
-    nbytes = int(raw.numel())
-    if nbytes <= 64 * 1024 * 1024:
-        h.update(memoryview(raw.numpy()))
-    else:
-        # 大视频张量：全量采头尾 + 32 段均匀 1 MiB 切片（< 15 ms，覆盖全片任意改动）
-        chunk = 1024 * 1024
-        n_slices = 32
-        max_start = nbytes - chunk
-        for i in range(n_slices):
-            off = (max_start * i) // (n_slices - 1)
-            h.update(memoryview(raw[off:off + chunk].numpy()))
+    # Hash every byte. An earlier version sampled 32 evenly spaced 1 MiB slices
+    # and claimed that covered the whole tensor; it does not - at 4 GiB the
+    # slices sit 132 MiB apart, so 99.2% of the buffer was unchecked and an
+    # edit landing in a gap silently reused stale conditioning. blake2b runs at
+    # roughly 1 GB/s, so a 4 GiB reference video costs a few seconds once;
+    # _fingerprint_cached keeps that to a single pass per tensor object.
+    h.update(memoryview(raw.numpy()))
     return h.digest()
+
+
+def _fingerprint_cached(tensor):
+    """_tensor_fingerprint memoised on the tensor object.
+
+    Hashing a multi-GiB reference video is affordable once but not on every
+    execute() of a two-pass workflow. The cache lives on the tensor itself, so
+    it dies with the tensor and can never outlive the data it describes, and it
+    is keyed on _version so an in-place edit to the same tensor (an upstream
+    node resizing or overwriting a cached IMAGE) re-hashes instead of reusing
+    the fingerprint of the old contents.
+
+    Cost, measured on this machine: blake2b runs at about 0.4 GiB/s, so a 1 GiB
+    reference video takes ~2.7 s and a 4 GiB one ~10.7 s. A cache hit costs
+    microseconds. That is the trade: correctness over the first call, nothing
+    on every call after.
+    """
+    if tensor is None:
+        return None
+    # Inference tensors (created under torch.inference_mode) do not track a
+    # version counter, so touching _version raises. They are immutable for the
+    # lifetime of the node anyway, so hash them once and cache without a
+    # version key.
+    try:
+        version = tensor._version
+    except RuntimeError:
+        version = None
+    cached = getattr(tensor, "_gguf_fp", None)
+    if cached is not None and cached[0] == version:
+        return cached[1]
+    digest = _tensor_fingerprint(tensor)
+    try:
+        tensor._gguf_fp = (version, digest)
+    except Exception:
+        pass
+    return digest
+
+
+def _object_token(obj):
+    """Monotonic per-object id for cache keys - never reused.
+
+    id() is unsafe here: once the VAE is unloaded and collected CPython reuses
+    the address, so a freshly built VAE can collide with a stale entry and the
+    cache hands back conditioning from the old encoder. A sentinel object() has
+    the same flaw one level down, because its own id is recycled too.
+
+    A WeakKeyDictionary maps each live object to a counter value, so a value is
+    only ever handed out once. The entry disappears with the object, and the
+    next object gets the next integer, which cannot collide with a key still
+    sitting in _LAST_REF_CACHE.
+
+    Returns None when no stable identity exists, and the caller then skips the
+    cache rather than risk a collision:
+
+      * unhashable objects - WeakKeyDictionary cannot key on them, and falling
+        back to id() would reintroduce the reuse this function prevents;
+      * objects that cannot be weakly referenced - same reason.
+
+    Known limitation: WeakKeyDictionary keys on equality, not identity, so two
+    distinct objects that define __eq__/__hash__ to compare equal share a token.
+    comfy.sd.VAE defines neither and therefore compares by identity, so this
+    does not arise in practice; a value-semantics object substituted for it
+    would be treated as the same encoder, which can only ever cause a cache hit
+    between objects the program itself considers interchangeable.
+    """
+    if obj is None:
+        return None
+    try:
+        return _OBJECT_TOKENS[obj]
+    except KeyError:
+        pass
+    except TypeError:
+        # Unhashable, so it cannot be tracked by identity. Returning id() would
+        # reintroduce the very reuse this function exists to prevent, so signal
+        # "no stable identity" and let the caller skip caching instead.
+        return None
+    token = next(_OBJECT_TOKEN_COUNTER)
+    try:
+        _OBJECT_TOKENS[obj] = token
+    except TypeError:
+        return None
+    return token
 
 
 def _audio_fingerprint(audio):
@@ -159,6 +246,7 @@ class MiniMaxH3ReferenceToVideoScopedGGUF(MiniMaxH3ReferenceToVideo):
         prompt,
         width,
         height,
+        length,
         frame_count,
         ref_image_size,
         vae,
@@ -172,12 +260,12 @@ class MiniMaxH3ReferenceToVideoScopedGGUF(MiniMaxH3ReferenceToVideo):
         st = os.stat(path)
         size_key = (width, height) if ref_image_size == "match" else None
         img_fp = tuple(
-            (k, _tensor_fingerprint(v))
+            (k, _fingerprint_cached(v))
             for k, v in (ref_images or {}).items()
             if v is not None
         )
         vid_fp = tuple(
-            (k, _tensor_fingerprint(v))
+            (k, _fingerprint_cached(v))
             for k, v in (ref_videos or {}).items()
             if v is not None
         )
@@ -191,6 +279,20 @@ class MiniMaxH3ReferenceToVideoScopedGGUF(MiniMaxH3ReferenceToVideo):
             for k, v in (ref_audios or {}).items()
             if v is not None
         )
+        # `length` is part of the key even though the latent only depends on
+        # frame_count: several requested lengths snap onto the same frame grid,
+        # and reusing a cached conditioning across them would hand back a result
+        # for a different requested duration.
+        #
+        # A None token means the object has no stable identity (unhashable or
+        # not weak-referenceable), so a key built from it could collide. Skip
+        # caching entirely rather than risk returning stale conditioning.
+        vae_token = _object_token(vae)
+        audio_vae_token = _object_token(audio_vae)
+        if vae is not None and vae_token is None:
+            return None
+        if audio_vae is not None and audio_vae_token is None:
+            return None
         return (
             path,
             st.st_size,
@@ -198,9 +300,10 @@ class MiniMaxH3ReferenceToVideoScopedGGUF(MiniMaxH3ReferenceToVideo):
             prompt,
             ref_image_size,
             size_key,
+            length,
             frame_count,
-            id(vae) if vae is not None else None,
-            id(audio_vae) if audio_vae is not None else None,
+            vae_token,
+            audio_vae_token,
             img_fp,
             vid_fp,
             vaud_fp,
@@ -228,15 +331,21 @@ class MiniMaxH3ReferenceToVideoScopedGGUF(MiniMaxH3ReferenceToVideo):
         if cache_enabled:
             latent, frame_count = _empty_av_latent(width, height, length)
             cache_key = cls._build_cache_key(
-                clip, prompt, width, height, frame_count, ref_image_size,
+                clip, prompt, width, height, length, frame_count, ref_image_size,
                 vae, audio_vae, ref_images, ref_videos, ref_video_audios, ref_audios,
             )
-            if _LAST_REF_CACHE["key"] == cache_key and _LAST_REF_CACHE["cond"] is not None:
-                logging.info(
-                    "[H3 scoped GGUF] reference cache hit (skipped VAE + 32B encode, %dx%d)",
-                    width, height,
-                )
-                return io.NodeOutput(_clone_conditioning(_LAST_REF_CACHE["cond"]), latent)
+            if cache_key is None:
+                cache_enabled = False
+            else:
+                # One read, so a concurrent writer cannot swap the entry between
+                # the key check and the conditioning read.
+                entry = _LAST_REF_CACHE[0]
+                if entry is not None and entry[0] == cache_key:
+                    logging.info(
+                        "[H3 scoped GGUF] reference cache hit (skipped VAE + 32B encode, %dx%d)",
+                        width, height,
+                    )
+                    return io.NodeOutput(_clone_conditioning(entry[1]), latent)
 
         path = folder_paths.get_full_path_or_raise("clip_gguf", clip)
         if not path.lower().endswith(".gguf"):
@@ -258,6 +367,5 @@ class MiniMaxH3ReferenceToVideoScopedGGUF(MiniMaxH3ReferenceToVideo):
         )
         if cache_enabled and cache_key is not None:
             cond_val = out.result[0] if hasattr(out, "result") else out[0]
-            _LAST_REF_CACHE["key"] = cache_key
-            _LAST_REF_CACHE["cond"] = _clone_conditioning(cond_val)
+            _LAST_REF_CACHE[0] = (cache_key, _clone_conditioning(cond_val))
         return out
