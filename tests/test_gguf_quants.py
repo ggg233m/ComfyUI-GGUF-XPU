@@ -199,3 +199,25 @@ def test_fp4_quants_match_gguf_reference(name):
     ).numpy()
 
     np.testing.assert_allclose(actual, expected, rtol=0, atol=0)
+
+# IQ quants take a grid table that is far too large for constant memory, so the
+# op receives it as an argument. Compare against the torch kernels, which were
+# themselves checked against gguf.
+IQ_SYCL_CASES = ("IQ1_S", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S")
+
+
+@pytest.mark.parametrize("name", IQ_SYCL_CASES)
+def test_iq_sycl_kernel_matches_torch_reference(name):
+    op = _sycl_op()
+    qtype = getattr(gguf.GGMLQuantizationType, name)
+    assert qtype in dequant._XPU_SYCL_QTYPES
+    blocks, block_size, type_size = _blocks(qtype)
+    blocks = torch.from_numpy(blocks)
+
+    expected = dequant.dequantize_functions[qtype](
+        blocks, block_size, type_size, torch.float32
+    )
+    grid = dequant._iq_sycl_grid(qtype, torch.device("xpu"))
+    actual = op(blocks.to("xpu"), int(qtype), torch.float32, grid).cpu()
+
+    assert torch.equal(actual, expected)

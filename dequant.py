@@ -473,8 +473,37 @@ _XPU_SYCL_QTYPES = frozenset({
     gguf.GGMLQuantizationType.Q4_1,
     gguf.GGMLQuantizationType.IQ4_NL,
     gguf.GGMLQuantizationType.BF16,
+    gguf.GGMLQuantizationType.IQ2_XXS,
+    gguf.GGMLQuantizationType.IQ2_XS,
+    gguf.GGMLQuantizationType.IQ2_S,
+    gguf.GGMLQuantizationType.IQ3_XXS,
+    gguf.GGMLQuantizationType.IQ3_S,
+    gguf.GGMLQuantizationType.IQ1_S,
 })
 _XPU_SYCL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+# The IQ kernels index a packed grid table (up to 64 KiB), too large for constant
+# memory, so it is uploaded once per device and passed to the op.
+_IQ_SYCL_GRID_DIMS = {
+    gguf.GGMLQuantizationType.IQ2_XXS: 8,
+    gguf.GGMLQuantizationType.IQ2_XS: 8,
+    gguf.GGMLQuantizationType.IQ2_S: 8,
+    gguf.GGMLQuantizationType.IQ3_XXS: 4,
+    gguf.GGMLQuantizationType.IQ3_S: 4,
+    gguf.GGMLQuantizationType.IQ1_S: 8,
+}
+_IQ_SYCL_GRIDS = {}
+
+def _iq_sycl_grid(qtype, device):
+    per_device = _IQ_SYCL_GRIDS.setdefault(device, {})
+    table = per_device.get(qtype)
+    if table is None:
+        source = getattr(gguf.quants, qtype.name)
+        source.init_grid()
+        width = _IQ_SYCL_GRID_DIMS[qtype]
+        table = torch.from_numpy(np.array(source.grid, copy=True)).reshape(-1, width).to(device)
+        per_device[qtype] = table
+    return table
 _XPU_SYCL_OP = None
 _XPU_SYCL_TRIED = False
 _XPU_SYCL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xpu_dequant")
@@ -551,6 +580,8 @@ def _dequantize_xpu_sycl(blocks, qtype, out_dtype):
     op = _get_xpu_sycl_op()
     if op is None:
         return None
+    if qtype in _IQ_SYCL_GRID_DIMS:
+        return op(blocks, int(qtype), out_dtype, _iq_sycl_grid(qtype, blocks.device))
     return op(blocks, int(qtype), out_dtype)
 
 

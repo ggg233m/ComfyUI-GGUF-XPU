@@ -10,6 +10,7 @@
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
+#include <optional>
 
 namespace comfyui_gguf_xpu {
 namespace {
@@ -26,6 +27,12 @@ constexpr int64_t GGML_TYPE_Q8_0   = 8;
 constexpr int64_t GGML_TYPE_Q2_K   = 10;
 constexpr int64_t GGML_TYPE_Q3_K   = 11;
 constexpr int64_t GGML_TYPE_BF16   = 30;
+constexpr int64_t GGML_TYPE_IQ2_XXS = 16;
+constexpr int64_t GGML_TYPE_IQ2_XS  = 17;
+constexpr int64_t GGML_TYPE_IQ3_XXS = 18;
+constexpr int64_t GGML_TYPE_IQ1_S   = 19;
+constexpr int64_t GGML_TYPE_IQ3_S   = 21;
+constexpr int64_t GGML_TYPE_IQ2_S   = 22;
 constexpr int64_t GGML_TYPE_Q4_K   = 12;
 constexpr int64_t GGML_TYPE_Q5_K   = 13;
 constexpr int64_t GGML_TYPE_Q6_K   = 14;
@@ -39,6 +46,18 @@ static inline float iq4_lut(int idx) {
   };
   return static_cast<float>(kVals[idx & 15]);
 }
+
+// ggml ksigns_iq2xs: one byte holds eight +-1 signs, bit j for element j.
+static const uint8_t kIqSigns[128] = {
+    0x00,0x81,0x82,0x03,0x84,0x05,0x06,0x87,0x88,0x09,0x0a,0x8b,0x0c,0x8d,0x8e,0x0f,
+    0x90,0x11,0x12,0x93,0x14,0x95,0x96,0x17,0x18,0x99,0x9a,0x1b,0x9c,0x1d,0x1e,0x9f,
+    0xa0,0x21,0x22,0xa3,0x24,0xa5,0xa6,0x27,0x28,0xa9,0xaa,0x2b,0xac,0x2d,0x2e,0xaf,
+    0x30,0xb1,0xb2,0x33,0xb4,0x35,0x36,0xb7,0xb8,0x39,0x3a,0xbb,0x3c,0xbd,0xbe,0x3f,
+    0xc0,0x41,0x42,0xc3,0x44,0xc5,0xc6,0x47,0x48,0xc9,0xca,0x4b,0xcc,0x4d,0x4e,0xcf,
+    0x50,0xd1,0xd2,0x53,0xd4,0x55,0x56,0xd7,0xd8,0x59,0x5a,0xdb,0x5c,0xdd,0xde,0x5f,
+    0x60,0xe1,0xe2,0x63,0xe4,0x65,0x66,0xe7,0xe8,0x69,0x6a,0xeb,0x6c,0xed,0xee,0x6f,
+    0xf0,0x71,0x72,0xf3,0x74,0xf5,0xf6,0x77,0x78,0xf9,0xfa,0x7b,0xfc,0x7d,0x7e,0xff,
+};
 
 constexpr int64_t kMaxGroups = 1LL << 18;  // 262,144 work-groups cap (grid-stride safe)
 
@@ -78,7 +97,12 @@ template <typename OutT> struct DequantQ51Kernel;
 template <typename OutT> struct DequantQ2KKernel;
 template <typename OutT> struct DequantQ3KKernel;
 template <typename OutT> struct DequantBF16Kernel;
-template <typename OutT> struct DequantBF16Kernel;
+template <typename OutT> struct DequantIQ2XXSKernel;
+template <typename OutT> struct DequantIQ2XSKernel;
+template <typename OutT> struct DequantIQ2SKernel;
+template <typename OutT> struct DequantIQ3XXSKernel;
+template <typename OutT> struct DequantIQ3SKernel;
+template <typename OutT> struct DequantIQ1SKernel;
 
 // ---------------------------------------------------------------------------
 // IQ4_XS: 256 elements / 136 bytes per block.
@@ -640,9 +664,210 @@ void launch_bf16(const uint8_t* src, OutT* dst, int64_t nBlocks,
   });
 }
 
+// IQ quants. Ported from ggml/src/ggml-sycl/dequantize.hpp, which uses 32
+// threads per block: il = tid/8 selects the 8-value group inside a 32-value
+// chunk and ib = tid%8 selects the chunk, so every lane writes 8 (or 4+4)
+// consecutive outputs at 32*ib + 8*il.
+constexpr int kIqThreads = 32;
+
+template <typename OutT>
+void launch_iq2_xxs(const uint8_t* src, OutT* dst, int64_t nBlocks,
+                    const float* grid, sycl::queue& q) {
+  constexpr int64_t kTypeSize = 66;
+  const int64_t launchGroups = nBlocks < kMaxGroups ? nBlocks : kMaxGroups;
+  q.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for<DequantIQ2XXSKernel<OutT>>(
+        sycl::nd_range<1>(sycl::range<1>(launchGroups * kIqThreads),
+                          sycl::range<1>(kIqThreads)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+          const int tid = static_cast<int>(item.get_local_linear_id());
+          const int il = tid >> 3;   // 0..3
+          const int ib = tid & 7;    // 0..7
+          for (int64_t blk = static_cast<int64_t>(item.get_group_linear_id());
+               blk < nBlocks; blk += launchGroups) {
+            const uint8_t* b = src + blk * kTypeSize;
+            const float d = load_fp16_le(b);
+            const uint8_t* qs = b + 2 + 8 * ib;
+            const uint32_t aux32 = load_u16_le(qs + 4) | (uint32_t(load_u16_le(qs + 6)) << 16);
+            const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.25f;
+            const uint8_t signs = kIqSigns[(aux32 >> (7 * il)) & 127];
+            const float* g = grid + static_cast<size_t>(qs[il]) * 8;
+            OutT* out = dst + (blk << 8) + (ib << 5) + (il << 3);
+            for (int j = 0; j < 8; ++j) {
+              out[j] = cast_out<OutT>(db * g[j] * ((signs >> j) & 1 ? -1.0f : 1.0f));
+            }
+          }
+        });
+  });
+}
+
+template <typename OutT>
+void launch_iq2_xs(const uint8_t* src, OutT* dst, int64_t nBlocks,
+                   const float* grid, sycl::queue& q) {
+  constexpr int64_t kTypeSize = 74;
+  const int64_t launchGroups = nBlocks < kMaxGroups ? nBlocks : kMaxGroups;
+  q.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for<DequantIQ2XSKernel<OutT>>(
+        sycl::nd_range<1>(sycl::range<1>(launchGroups * kIqThreads),
+                          sycl::range<1>(kIqThreads)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+          const int tid = static_cast<int>(item.get_local_linear_id());
+          const int il = tid >> 3;
+          const int ib = tid & 7;
+          for (int64_t blk = static_cast<int64_t>(item.get_group_linear_id());
+               blk < nBlocks; blk += launchGroups) {
+            const uint8_t* b = src + blk * kTypeSize;
+            const float d = load_fp16_le(b);
+            const uint8_t* q2 = b + 2 + 8 * ib;
+            const uint16_t qv = load_u16_le(q2 + 2 * il);
+            const uint32_t sc = (b[66 + ib] >> (4 * (il >> 1))) & 0x0F;
+            const float db = d * (0.5f + static_cast<float>(sc)) * 0.25f;
+            const uint8_t signs = kIqSigns[qv >> 9];
+            const float* g = grid + static_cast<size_t>(qv & 511) * 8;
+            OutT* out = dst + (blk << 8) + (ib << 5) + (il << 3);
+            for (int j = 0; j < 8; ++j) {
+              out[j] = cast_out<OutT>(db * g[j] * ((signs >> j) & 1 ? -1.0f : 1.0f));
+            }
+          }
+        });
+  });
+}
+
+template <typename OutT>
+void launch_iq2_s(const uint8_t* src, OutT* dst, int64_t nBlocks,
+                  const float* grid, sycl::queue& q) {
+  constexpr int64_t kTypeSize = 82;
+  const int64_t launchGroups = nBlocks < kMaxGroups ? nBlocks : kMaxGroups;
+  q.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for<DequantIQ2SKernel<OutT>>(
+        sycl::nd_range<1>(sycl::range<1>(launchGroups * kIqThreads),
+                          sycl::range<1>(kIqThreads)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+          const int tid = static_cast<int>(item.get_local_linear_id());
+          const int il = tid >> 3;
+          const int ib = tid & 7;
+          for (int64_t blk = static_cast<int64_t>(item.get_group_linear_id());
+               blk < nBlocks; blk += launchGroups) {
+            const uint8_t* b = src + blk * kTypeSize;
+            const float d = load_fp16_le(b);
+            const uint32_t gidx = b[2 + 4 * ib + il] |
+                                  ((static_cast<uint32_t>(b[66 + ib]) << (8 - 2 * il)) & 0x300u);
+            const uint32_t sc = (b[74 + ib] >> (4 * (il >> 1))) & 0x0F;
+            const float db = d * (0.5f + static_cast<float>(sc)) * 0.25f;
+            const uint8_t signs = b[2 + 32 + 4 * ib + il];
+            const float* g = grid + static_cast<size_t>(gidx) * 8;
+            OutT* out = dst + (blk << 8) + (ib << 5) + (il << 3);
+            for (int j = 0; j < 8; ++j) {
+              out[j] = cast_out<OutT>(db * g[j] * ((signs >> j) & 1 ? -1.0f : 1.0f));
+            }
+          }
+        });
+  });
+}
+template <typename OutT>
+void launch_iq3_xxs(const uint8_t* src, OutT* dst, int64_t nBlocks,
+                    const float* grid, sycl::queue& q) {
+  constexpr int64_t kTypeSize = 98;
+  const int64_t launchGroups = nBlocks < kMaxGroups ? nBlocks : kMaxGroups;
+  q.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for<DequantIQ3XXSKernel<OutT>>(
+        sycl::nd_range<1>(sycl::range<1>(launchGroups * kIqThreads),
+                          sycl::range<1>(kIqThreads)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+          const int tid = static_cast<int>(item.get_local_linear_id());
+          const int il = tid >> 3;
+          const int ib = tid & 7;
+          for (int64_t blk = static_cast<int64_t>(item.get_group_linear_id());
+               blk < nBlocks; blk += launchGroups) {
+            const uint8_t* b = src + blk * kTypeSize;
+            const float d = load_fp16_le(b);
+            const uint8_t* q3 = b + 2 + 8 * ib;
+            const uint32_t aux32 = load_u16_le(b + 2 + 64 + 4 * ib) |
+                                   (static_cast<uint32_t>(load_u16_le(b + 2 + 66 + 4 * ib)) << 16);
+            const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+            const uint8_t signs = kIqSigns[(aux32 >> (7 * il)) & 127];
+            const float* g1 = grid + static_cast<size_t>(q3[2 * il + 0]) * 4;
+            const float* g2 = grid + static_cast<size_t>(q3[2 * il + 1]) * 4;
+            OutT* out = dst + (blk << 8) + (ib << 5) + (il << 3);
+            for (int j = 0; j < 4; ++j) {
+              out[j] = cast_out<OutT>(db * g1[j] * ((signs >> j) & 1 ? -1.0f : 1.0f));
+              out[j + 4] = cast_out<OutT>(db * g2[j] * ((signs >> (j + 4)) & 1 ? -1.0f : 1.0f));
+            }
+          }
+        });
+  });
+}
+
+template <typename OutT>
+void launch_iq3_s(const uint8_t* src, OutT* dst, int64_t nBlocks,
+                  const float* grid, sycl::queue& q) {
+  constexpr int64_t kTypeSize = 110;
+  const int64_t launchGroups = nBlocks < kMaxGroups ? nBlocks : kMaxGroups;
+  q.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for<DequantIQ3SKernel<OutT>>(
+        sycl::nd_range<1>(sycl::range<1>(launchGroups * kIqThreads),
+                          sycl::range<1>(kIqThreads)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+          const int tid = static_cast<int>(item.get_local_linear_id());
+          const int il = tid >> 3;
+          const int ib = tid & 7;
+          for (int64_t blk = static_cast<int64_t>(item.get_group_linear_id());
+               blk < nBlocks; blk += launchGroups) {
+            const uint8_t* b = src + blk * kTypeSize;
+            const float d = load_fp16_le(b);
+            const uint8_t* qs = b + 2 + 8 * ib;
+            const uint8_t qh = b[2 + 64 + ib];
+            const uint32_t g1 = qs[2 * il + 0] | ((static_cast<uint32_t>(qh) << (8 - 2 * il)) & 0x100u);
+            const uint32_t g2 = qs[2 * il + 1] | ((static_cast<uint32_t>(qh) << (7 - 2 * il)) & 0x100u);
+            const float db = d * static_cast<float>(1 + 2 * ((b[2 + 104 + (ib >> 1)] >> (4 * (ib & 1))) & 0x0F));
+            const uint8_t signs = b[2 + 72 + 4 * ib + il];
+            const float* p1 = grid + static_cast<size_t>(g1) * 4;
+            const float* p2 = grid + static_cast<size_t>(g2) * 4;
+            OutT* out = dst + (blk << 8) + (ib << 5) + (il << 3);
+            for (int j = 0; j < 4; ++j) {
+              out[j] = cast_out<OutT>(db * p1[j] * ((signs >> j) & 1 ? -1.0f : 1.0f));
+              out[j + 4] = cast_out<OutT>(db * p2[j] * ((signs >> (j + 4)) & 1 ? -1.0f : 1.0f));
+            }
+          }
+        });
+  });
+}
+
+template <typename OutT>
+void launch_iq1_s(const uint8_t* src, OutT* dst, int64_t nBlocks,
+                  const float* grid, sycl::queue& q) {
+  constexpr int64_t kTypeSize = 50;
+  const int64_t launchGroups = nBlocks < kMaxGroups ? nBlocks : kMaxGroups;
+  q.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for<DequantIQ1SKernel<OutT>>(
+        sycl::nd_range<1>(sycl::range<1>(launchGroups * kIqThreads),
+                          sycl::range<1>(kIqThreads)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+          const int tid = static_cast<int>(item.get_local_linear_id());
+          const int il = tid >> 3;
+          const int ib = tid & 7;
+          for (int64_t blk = static_cast<int64_t>(item.get_group_linear_id());
+               blk < nBlocks; blk += launchGroups) {
+            const uint8_t* b = src + blk * kTypeSize;
+            const float d = load_fp16_le(b);
+            const uint16_t qh = load_u16_le(b + 2 + 32 + 2 * ib);
+            const float delta = (qh & 0x8000) ? -0.125f : 0.125f;
+            const float db = d * static_cast<float>(2 * ((qh >> 12) & 7) + 1);
+            const uint32_t gidx = b[2 + 4 * ib + il] |
+                                  ((static_cast<uint32_t>((qh >> (3 * il)) & 7)) << 8);
+            const float* g = grid + static_cast<size_t>(gidx) * 8;
+            OutT* out = dst + (blk << 8) + (ib << 5) + (il << 3);
+            for (int j = 0; j < 8; ++j) {
+              out[j] = cast_out<OutT>(db * (g[j] + delta));
+            }
+          }
+        });
+  });
+}
+
 template <typename OutT>
 void dispatch_qtype(int64_t qtype, const uint8_t* src, OutT* dst,
-                    int64_t nBlocks, sycl::queue& q) {
+                    int64_t nBlocks, const float* grid, sycl::queue& q) {
   switch (qtype) {
     case GGML_TYPE_IQ4_XS: launch_iq4_xs<OutT>(src, dst, nBlocks, q); break;
     case GGML_TYPE_Q5_K:   launch_q5_k<OutT>(src, dst, nBlocks, q);   break;
@@ -657,13 +882,20 @@ void dispatch_qtype(int64_t qtype, const uint8_t* src, OutT* dst,
     case GGML_TYPE_Q2_K:   launch_q2_k<OutT>(src, dst, nBlocks, q);   break;
     case GGML_TYPE_Q3_K:   launch_q3_k<OutT>(src, dst, nBlocks, q);   break;
     case GGML_TYPE_BF16:   launch_bf16<OutT>(src, dst, nBlocks, q);   break;
+    case GGML_TYPE_IQ2_XXS: launch_iq2_xxs<OutT>(src, dst, nBlocks, grid, q); break;
+    case GGML_TYPE_IQ2_XS:  launch_iq2_xs<OutT>(src, dst, nBlocks, grid, q);  break;
+    case GGML_TYPE_IQ2_S:   launch_iq2_s<OutT>(src, dst, nBlocks, grid, q);   break;
+    case GGML_TYPE_IQ3_XXS: launch_iq3_xxs<OutT>(src, dst, nBlocks, grid, q); break;
+    case GGML_TYPE_IQ3_S:   launch_iq3_s<OutT>(src, dst, nBlocks, grid, q);   break;
+    case GGML_TYPE_IQ1_S:   launch_iq1_s<OutT>(src, dst, nBlocks, grid, q);   break;
     default:
       TORCH_CHECK(false, "comfyui_gguf_xpu: unsupported qtype ", qtype);
   }
 }
 
 at::Tensor dequantize_xpu(const at::Tensor& blocks, int64_t qtype,
-                          at::ScalarType outDtype) {
+                          at::ScalarType outDtype,
+                          const std::optional<at::Tensor>& grid) {
   TORCH_CHECK(blocks.device().is_xpu(), "blocks must be on XPU");
   TORCH_CHECK(blocks.scalar_type() == at::kByte, "blocks must be uint8");
   TORCH_CHECK(blocks.dim() == 2, "blocks must be 2D [n_blocks, type_size]");
@@ -684,6 +916,12 @@ at::Tensor dequantize_xpu(const at::Tensor& blocks, int64_t qtype,
     case GGML_TYPE_Q2_K:   blockSize = 256; expectedTypeSize = 84;  break;
     case GGML_TYPE_Q3_K:   blockSize = 256; expectedTypeSize = 110; break;
     case GGML_TYPE_BF16:   blockSize = 1;   expectedTypeSize = 2;   break;
+    case GGML_TYPE_IQ2_XXS: blockSize = 256; expectedTypeSize = 66;  break;
+    case GGML_TYPE_IQ2_XS:  blockSize = 256; expectedTypeSize = 74;  break;
+    case GGML_TYPE_IQ2_S:   blockSize = 256; expectedTypeSize = 82;  break;
+    case GGML_TYPE_IQ3_XXS: blockSize = 256; expectedTypeSize = 98;  break;
+    case GGML_TYPE_IQ3_S:   blockSize = 256; expectedTypeSize = 110; break;
+    case GGML_TYPE_IQ1_S:   blockSize = 256; expectedTypeSize = 50;  break;
     default:
       TORCH_CHECK(false, "comfyui_gguf_xpu: unsupported qtype ", qtype);
   }
@@ -696,15 +934,16 @@ at::Tensor dequantize_xpu(const at::Tensor& blocks, int64_t qtype,
   auto out = at::empty({nBlocks, blockSize}, blocks.options().dtype(outDtype));
   if (nBlocks == 0) return out;
 
+  const float* gridPtr = grid.has_value() ? grid->data_ptr<float>() : nullptr;
   const uint8_t* src = srcTensor.data_ptr<uint8_t>();
   auto& q = c10::xpu::getCurrentXPUStream(blocks.device().index()).queue();
 
   if (outDtype == at::kBFloat16) {
-    dispatch_qtype<bf16_t>(qtype, src, reinterpret_cast<bf16_t*>(out.data_ptr()), nBlocks, q);
+    dispatch_qtype<bf16_t>(qtype, src, reinterpret_cast<bf16_t*>(out.data_ptr()), nBlocks, gridPtr, q);
   } else if (outDtype == at::kHalf) {
-    dispatch_qtype<fp16_t>(qtype, src, reinterpret_cast<fp16_t*>(out.data_ptr()), nBlocks, q);
+    dispatch_qtype<fp16_t>(qtype, src, reinterpret_cast<fp16_t*>(out.data_ptr()), nBlocks, gridPtr, q);
   } else if (outDtype == at::kFloat) {
-    dispatch_qtype<float>(qtype, src, out.data_ptr<float>(), nBlocks, q);
+    dispatch_qtype<float>(qtype, src, out.data_ptr<float>(), nBlocks, gridPtr, q);
   } else {
     TORCH_CHECK(false, "comfyui_gguf_xpu: unsupported output dtype ", outDtype);
   }
@@ -715,7 +954,8 @@ at::Tensor dequantize_xpu(const at::Tensor& blocks, int64_t qtype,
 }  // namespace comfyui_gguf_xpu
 
 TORCH_LIBRARY(comfyui_gguf_xpu, m) {
-  m.def("dequantize(Tensor blocks, int qtype, ScalarType out_dtype) -> Tensor");
+  // grid defaults to None so the original three-argument form still works.
+  m.def("dequantize(Tensor blocks, int qtype, ScalarType out_dtype, Tensor? grid=None) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(comfyui_gguf_xpu, XPU, m) {
