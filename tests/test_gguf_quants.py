@@ -54,3 +54,20 @@ def test_iq_quants_match_gguf_reference(name):
 def test_iq_quants_route_through_torch_kernels(name):
     qtype = getattr(gguf.GGMLQuantizationType, name)
     assert qtype in dequant.dequantize_functions
+
+def test_numpy_fallback_returns_logical_shape():
+    # TQ2_0 is decodable by gguf but has no torch kernel here, so it exercises the
+    # generic path. It used to return a flat (n_blocks, block_size) tensor.
+    qtype = gguf.GGMLQuantizationType.TQ2_0
+    block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
+    assert qtype not in dequant.dequantize_functions
+    blocks = torch.zeros((3, type_size), dtype=torch.uint8)
+
+    class _Stub(torch.Tensor):
+        pass
+
+    stub = blocks.as_subclass(_Stub)
+    stub.tensor_type = qtype
+    stub.tensor_shape = torch.Size([3 * block_size // 2, 2])
+    actual = dequant.dequantize_tensor(stub, dtype=torch.float32)
+    assert tuple(actual.shape) == (3 * block_size // 2, 2)
