@@ -120,8 +120,16 @@ def test_deepstack_leaves_positional_keys_alone():
     assert _deepstack_targets(_deepstack_sd((0, 1, 2))) == ["0", "1", "2"]
 
 
-def test_deepstack_single_tap_is_not_guessed():
-    assert _deepstack_targets(_deepstack_sd((11,))) == ["11"]
+def test_deepstack_single_tap_uses_declared_order():
+    # One merger tap is still renumberable: the file says which layer it belongs to.
+    sd = _deepstack_sd((17,))
+    declared = [i in (5, 11, 17) for i in range(24)]
+    mapped = loader.sd_map_replace(loader.deepstack_reindex(sd, declared), loader.CLIP_VISION_QWEN3_MAP)
+    assert "visual.deepstack_merger_list.2.norm.weight" in mapped
+
+
+def test_deepstack_single_tap_without_metadata_is_positional():
+    assert _deepstack_targets(_deepstack_sd((11,))) == ["0"]
 
 
 def test_image_arch_list_tracks_comfy_registry():

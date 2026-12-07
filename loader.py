@@ -124,7 +124,7 @@ def gguf_sd_loader(path, handle_prefix="model.diffusion_model.", is_text_model=F
     elif arch_str not in TXT_ARCH_LIST and is_text_model:
         if type_str not in VIS_TYPE_LIST:
             raise ValueError(f"Unexpected text model architecture type in GGUF file: {arch_str!r}")
-    elif arch_str not in _img_arch_list() and not is_text_model:
+    elif arch_str.lower() not in _img_arch_list() and not is_text_model:
         raise ValueError(f"Unexpected architecture type in GGUF file: {arch_str!r}")
 
     if compat:
@@ -276,9 +276,8 @@ def deepstack_reindex(raw_sd, deepstack_visual_indexes=None):
     tapped = sorted({
         int(m.group(1)) for m in (_DEEPSTACK_KEY.match(k) for k in raw_sd) if m
     })
-    if len(tapped) < 2 or tapped == list(range(len(tapped))):
-        # A lone tap cannot be renumbered from the file alone, and 0..n-1 is
-        # already positional.
+    if not tapped or tapped == list(range(len(tapped))):
+        # 0..n-1 is already positional.
         return raw_sd
     declared = None if deepstack_visual_indexes is None else [
         i for i, is_tap in enumerate(deepstack_visual_indexes) if is_tap
@@ -301,9 +300,11 @@ def deepstack_reindex(raw_sd, deepstack_visual_indexes=None):
 def mmproj_deepstack_layers(path):
     """The tower's own deepstack layer list, or None when the file does not record it."""
     reader = gguf.GGUFReader(path)
-    layers = get_list_field(reader, "clip.vision.is_deepstack_layers", bool)
-    del reader
-    return layers
+    try:
+        return get_list_field(reader, "clip.vision.is_deepstack_layers", bool)
+    finally:
+        # Releases the mmap; leaving it open keeps the file locked on Windows.
+        del reader
 
 def llama_permute(raw_sd, n_head, n_head_kv):
     # Reverse version of LlamaModel.permute in llama.cpp convert script
