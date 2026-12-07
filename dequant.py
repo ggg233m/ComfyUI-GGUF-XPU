@@ -510,6 +510,7 @@ def _iq_sycl_grid(qtype, device):
     return table
 _XPU_SYCL_OP = None
 _XPU_SYCL_TRIED = False
+_XPU_SYCL_LOAD_ERRORS = []
 _XPU_SYCL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xpu_dequant")
 # Two builds of the same kernel. The DG2 one is AOT-compiled for Xe-HPG and starts
 # in ~9 ms; the SPIR-V one JIT-compiles at runtime (~590 ms once) but runs on any
@@ -534,13 +535,15 @@ def _is_dg2_device() -> bool:
 def _try_load_xpu_sycl(lib_path: str):
     """Load one kernel build and return its op, or None if it will not load."""
     if not os.path.isfile(lib_path):
+        logging.debug("ComfyUI-GGUF: %s is missing", os.path.basename(lib_path))
         return None
     try:
         torch.ops.load_library(lib_path)
     except Exception as exc:
         # A stale or foreign-architecture build must not abort startup: the other
-        # variant, or the CPU path, still works.
-        logging.debug("ComfyUI-GGUF: %s did not load: %s", os.path.basename(lib_path), exc)
+        # variant, or the CPU path, still works. Remember why it failed so a total
+        # failure can say something more useful than "no kernel loaded".
+        _XPU_SYCL_LOAD_ERRORS.append(f"{os.path.basename(lib_path)}: {exc}")
         return None
     return getattr(getattr(torch.ops, "comfyui_gguf_xpu", None), "dequantize", None)
 
@@ -558,12 +561,9 @@ def _get_xpu_sycl_op():
     # Both builds register the same op, so load exactly one: prefer the AOT build
     # on the hardware it targets, then fall back to SPIR-V, which JIT-compiles for
     # whatever GPU is actually present.
-    candidates = []
-    if _is_dg2_device():
-        candidates.append(_XPU_SYCL_LIB_DG2)
-    candidates.append(_XPU_SYCL_LIB_SPIR64)
-    if not _is_dg2_device():
-        candidates.append(_XPU_SYCL_LIB_DG2)
+    del _XPU_SYCL_LOAD_ERRORS[:]
+    dg2 = _is_dg2_device()
+    candidates = [_XPU_SYCL_LIB_DG2, _XPU_SYCL_LIB_SPIR64] if dg2 else [_XPU_SYCL_LIB_SPIR64, _XPU_SYCL_LIB_DG2]
 
     for lib_path in candidates:
         op = _try_load_xpu_sycl(lib_path)
@@ -573,9 +573,16 @@ def _get_xpu_sycl_op():
         logging.info("ComfyUI-GGUF: loaded native SYCL GGUF dequant (%s)", os.path.basename(lib_path))
         return _XPU_SYCL_OP
 
+    # Nothing loaded. That is a real regression - every dequantize then runs on the
+    # CPU - and the usual cause is a rebuild against a different torch ABI, which
+    # only shows up as slowness unless it is said out loud.
     logging.warning(
-        "ComfyUI-GGUF: no native SYCL GGUF dequant kernel loaded; using the CPU path"
+        "ComfyUI-GGUF: no native SYCL GGUF dequant kernel loaded; dequantization "
+        "will fall back to CPU and be much slower. Rebuild with "
+        "xpu_dequant/build_xpu_dequant.bat if torch changed."
     )
+    for line in dict.fromkeys(_XPU_SYCL_LOAD_ERRORS):
+        logging.warning("ComfyUI-GGUF:   %s", line)
     _XPU_SYCL_OP = None
     return _XPU_SYCL_OP
 

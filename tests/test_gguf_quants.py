@@ -1,3 +1,5 @@
+import logging
+
 import gguf
 import numpy as np
 import pytest
@@ -230,3 +232,21 @@ def test_iq_sycl_kernel_matches_torch_reference(name):
     actual = op(blocks.to("xpu"), int(qtype), torch.float32, grid).cpu()
 
     assert torch.equal(actual, expected)
+
+# A silent fallback to CPU is the failure mode that hides a stale or ABI-mismatched
+# kernel: everything still runs, just several times slower.
+def test_missing_kernel_warns_loudly(tmp_path, monkeypatch, caplog):
+    bogus = tmp_path / "nope.pyd"
+    bogus.write_bytes(b"not a torch extension")
+    monkeypatch.setattr(dequant, "_XPU_SYCL_LIB_DG2", str(bogus))
+    monkeypatch.setattr(dequant, "_XPU_SYCL_LIB_SPIR64", str(bogus))
+    monkeypatch.setattr(dequant, "_XPU_SYCL_TRIED", False)
+    monkeypatch.setattr(dequant, "_XPU_SYCL_OP", None)
+
+    with caplog.at_level(logging.WARNING, logger="root"):
+        assert dequant._get_xpu_sycl_op() is None
+
+    text = caplog.text
+    assert "fall back to CPU" in text
+    # The underlying reason has to be visible, not buried at debug level.
+    assert "nope.pyd" in text
