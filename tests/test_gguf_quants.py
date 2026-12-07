@@ -1,0 +1,41 @@
+import gguf
+import numpy as np
+import pytest
+import torch
+
+import dequant
+import loader
+
+
+# IQ quants are only reachable through the torch kernels once they are registered,
+# and the gguf package is the reference implementation for all of them.
+IQ_CASES = ("IQ1_S", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S")
+K_CASES = ("Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K")
+# Byte ranges holding the fp16 scales each block type multiplies by.
+SCALE_BLOCKS = {
+    "Q2_K": ((0, 2), (-2, None)),
+    "Q3_K": ((-2, None),),
+    "Q4_K": ((0, 2), (2, 4)),
+    "Q5_K": ((0, 2), (2, 4)),
+    "Q6_K": ((-2, None),),
+}
+
+
+def _fp16_bytes(values):
+    return np.asarray(values, dtype=np.float16).view(np.uint8).reshape(-1, 2)
+
+
+def _blocks(qtype, *, count=6, seed=20261207):
+    block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
+    rng = np.random.default_rng(seed)
+    blocks = rng.integers(0, 256, size=(count, type_size), dtype=np.uint8)
+    # The fp16 scale fields must be finite or both sides just return NaN.
+    blocks[:, 0:2] = _fp16_bytes(rng.uniform(0.005, 0.4, count))
+    for start, stop in SCALE_BLOCKS.get(qtype.name, ()):
+        field = slice(start, stop) if start >= 0 else slice(type_size + start, type_size)
+        blocks[:, field] = _fp16_bytes(rng.uniform(0.005, 0.4, count))
+    return blocks, block_size, type_size
+
+
+def _reference(blocks, qtype):
+    return gguf.quants.dequantize(blocks, qtype).astype(np.float32).reshape(blocks.shape[0], -1)
