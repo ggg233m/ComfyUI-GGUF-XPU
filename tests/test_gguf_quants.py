@@ -71,3 +71,48 @@ def test_numpy_fallback_returns_logical_shape():
     stub.tensor_shape = torch.Size([3 * block_size // 2, 2])
     actual = dequant.dequantize_tensor(stub, dtype=torch.float32)
     assert tuple(actual.shape) == (3 * block_size // 2, 2)
+
+def _deepstack_sd(taps):
+    return {
+        f"v.deepstack.{tap}.{suffix}.weight": None
+        for tap in taps
+        for suffix in ("norm", "fc1", "fc2")
+    }
+
+
+def _deepstack_targets(sd):
+    mapped = loader.sd_map_replace(loader.deepstack_reindex(sd, None), loader.CLIP_VISION_QWEN3_MAP)
+    return sorted({k.split(".")[2] for k in mapped})
+
+
+@pytest.mark.parametrize(
+    "taps,declared",
+    (
+        ((8, 16, 24), [i in (8, 16, 24) for i in range(27)]),   # 8B / 32B towers
+        ((5, 11, 17), [i in (5, 11, 17) for i in range(24)]),   # 4B / 2B towers
+    ),
+)
+def test_deepstack_taps_are_renumbered_positionally(taps, declared):
+    sd = _deepstack_sd(taps)
+    mapped = loader.sd_map_replace(loader.deepstack_reindex(sd, declared), loader.CLIP_VISION_QWEN3_MAP)
+    assert "visual.deepstack_merger_list.0.norm.weight" in mapped
+    assert "visual.deepstack_merger_list.2.norm.weight" in mapped
+    for tap in taps:
+        assert f"visual.deepstack_merger_list.{tap}.norm.weight" not in mapped or tap < 3
+
+
+def test_deepstack_falls_back_to_reading_order_without_metadata():
+    assert _deepstack_targets(_deepstack_sd((5, 11, 17))) == ["0", "1", "2"]
+
+
+def test_deepstack_leaves_positional_keys_alone():
+    assert _deepstack_targets(_deepstack_sd((0, 1, 2))) == ["0", "1", "2"]
+
+
+def test_deepstack_single_tap_is_not_guessed():
+    assert _deepstack_targets(_deepstack_sd((11,))) == ["11"]
+
+
+def test_image_arch_list_tracks_comfy_registry():
+    assert "krea2" in loader.IMG_ARCH_LIST
+    assert {"flux", "qwen_image", "wan", "sd1", "sdxl", "sd3", "aura", "hyvid"} <= loader.IMG_ARCH_LIST

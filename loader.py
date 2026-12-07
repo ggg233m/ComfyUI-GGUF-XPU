@@ -9,7 +9,21 @@ import os
 from .ops import GGMLTensor
 from .dequant import is_quantized, dequantize_tensor
 
-IMG_ARCH_LIST = {"flux", "sd1", "sdxl", "sd3", "aura", "hidream", "cosmos", "ltxv", "hyvid", "wan", "lumina2", "qwen_image"}
+# Architectures ComfyUI still loads that no longer carry an image_model of their
+# own, plus the llama.cpp names for the ones that do. Everything ComfyUI currently
+# registers is added below, so this list cannot fall behind new models.
+_LEGACY_IMG_ARCH = {"aura", "hyvid", "ltxv", "sd1", "sdxl", "sd3", "wan"}
+
+def _comfy_img_archs():
+    from comfy import supported_models
+    archs = set(_LEGACY_IMG_ARCH)
+    for model in supported_models.models:
+        arch = (getattr(model, "unet_config", None) or {}).get("image_model")
+        if arch:
+            archs.add(arch.lower())
+    return archs
+
+IMG_ARCH_LIST = _comfy_img_archs()
 TXT_ARCH_LIST = {"t5", "t5encoder", "llama", "qwen2vl", "qwen3", "qwen3vl", "gemma3"}
 VIS_TYPE_LIST = {"clip-vision", "mmproj"}
 
@@ -209,9 +223,6 @@ GEMMA3_SD_MAP.update({
 # Qwen3-VL vision tower (MiniMax H3 uses the truncated 32B encoder).
 # llama.cpp mmproj names -> ComfyUI visual.* names.
 CLIP_VISION_QWEN3_MAP = {
-    "v.deepstack.8.":  "visual.deepstack_merger_list.0.",
-    "v.deepstack.16.": "visual.deepstack_merger_list.1.",
-    "v.deepstack.24.": "visual.deepstack_merger_list.2.",
     "v.deepstack.":    "visual.deepstack_merger_list.",
     ".fc": ".linear_fc",
     "mm.0": "visual.merger.linear_fc1",
@@ -250,6 +261,45 @@ def sd_map_replace(raw_sd, key_map):
             k = k.replace(s,d)
         sd[k] = v
     return sd
+
+# The block index llama.cpp writes after "v.deepstack." is the *tower* layer the
+# merger taps, so it is 8/16/24 on the 8B and 32B towers and 5/11/17 on the 4B one.
+# ComfyUI indexes deepstack_merger_list by position instead, so the two ids have to
+# be renumbered from the indices the file itself declares.
+_DEEPSTACK_KEY = re.compile(r"v\.deepstack\.(\d+)\.")
+
+def deepstack_reindex(raw_sd, deepstack_visual_indexes=None):
+    tapped = sorted({
+        int(m.group(1)) for m in (_DEEPSTACK_KEY.match(k) for k in raw_sd) if m
+    })
+    if len(tapped) < 2 or tapped == list(range(len(tapped))):
+        # A lone tap cannot be renumbered from the file alone, and 0..n-1 is
+        # already positional.
+        return raw_sd
+    declared = None if deepstack_visual_indexes is None else [
+        i for i, is_tap in enumerate(deepstack_visual_indexes) if is_tap
+    ]
+    if declared is None or not set(tapped) <= set(declared):
+        if declared is not None:
+            logging.warning(f"Deepstack taps {tapped} are missing from the tower's declared list {declared}, using reading order.")
+        order = list(range(len(tapped)))
+    else:
+        order = [declared.index(t) for t in tapped]
+
+    renumbered = {}
+    for key, value in raw_sd.items():
+        match = _DEEPSTACK_KEY.match(key)
+        if match is not None:
+            key = key.replace(f"v.deepstack.{match.group(1)}.", f"v.deepstack.{order[tapped.index(int(match.group(1)))]}.", 1)
+        renumbered[key] = value
+    return renumbered
+
+def mmproj_deepstack_layers(path):
+    """The tower's own deepstack layer list, or None when the file does not record it."""
+    reader = gguf.GGUFReader(path)
+    layers = get_list_field(reader, "clip.vision.is_deepstack_layers", bool)
+    del reader
+    return layers
 
 def llama_permute(raw_sd, n_head, n_head_kv):
     # Reverse version of LlamaModel.permute in llama.cpp convert script
@@ -333,6 +383,7 @@ def gguf_mmproj_loader(path):
     # the Qwen2-VL layout, so presence of any "deepstack" key selects the
     # Qwen3 mapping table instead of the legacy one.
     if any("deepstack" in key for key in vsd):
+        vsd = deepstack_reindex(vsd, mmproj_deepstack_layers(target))
         vsd = sd_map_replace(vsd, CLIP_VISION_QWEN3_MAP)
     else:
         vsd = sd_map_replace(vsd, CLIP_VISION_SD_MAP)
