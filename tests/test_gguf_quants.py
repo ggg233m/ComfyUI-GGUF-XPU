@@ -119,8 +119,9 @@ def test_deepstack_single_tap_is_not_guessed():
 
 
 def test_image_arch_list_tracks_comfy_registry():
-    assert "krea2" in loader.IMG_ARCH_LIST
-    assert {"flux", "qwen_image", "wan", "sd1", "sdxl", "sd3", "aura", "hyvid"} <= loader.IMG_ARCH_LIST
+    archs = loader._img_arch_list()
+    assert "krea2" in archs
+    assert {"flux", "qwen_image", "wan", "sd1", "sdxl", "sd3", "aura", "hyvid"} <= archs
 
 # Q5_0/Q5_1/Q2_K/Q3_K gained native SYCL kernels; check they agree bit for bit
 # with the torch implementations that were verified against gguf itself.

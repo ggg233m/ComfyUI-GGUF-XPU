@@ -11,19 +11,23 @@ from .dequant import is_quantized, dequantize_tensor
 
 # Architectures ComfyUI still loads that no longer carry an image_model of their
 # own, plus the llama.cpp names for the ones that do. Everything ComfyUI currently
-# registers is added below, so this list cannot fall behind new models.
+# registers is added by _img_arch_list(), so this set cannot fall behind new models.
 _LEGACY_IMG_ARCH = {"aura", "hyvid", "ltxv", "sd1", "sdxl", "sd3", "wan"}
+_IMG_ARCH_LIST = None
 
-def _comfy_img_archs():
-    from comfy import supported_models
-    archs = set(_LEGACY_IMG_ARCH)
-    for model in supported_models.models:
-        arch = (getattr(model, "unet_config", None) or {}).get("image_model")
-        if arch:
-            archs.add(arch.lower())
-    return archs
-
-IMG_ARCH_LIST = _comfy_img_archs()
+def _img_arch_list():
+    """Resolved on first load, not at import: supported_models pulls in every model
+    module and would otherwise delay startup for nodes that never touch GGUF."""
+    global _IMG_ARCH_LIST
+    if _IMG_ARCH_LIST is None:
+        from comfy import supported_models
+        archs = set(_LEGACY_IMG_ARCH)
+        for model in supported_models.models:
+            arch = (getattr(model, "unet_config", None) or {}).get("image_model")
+            if arch:
+                archs.add(arch.lower())
+        _IMG_ARCH_LIST = archs
+    return _IMG_ARCH_LIST
 TXT_ARCH_LIST = {"t5", "t5encoder", "llama", "qwen2vl", "qwen3", "qwen3vl", "gemma3"}
 VIS_TYPE_LIST = {"clip-vision", "mmproj"}
 
@@ -120,7 +124,7 @@ def gguf_sd_loader(path, handle_prefix="model.diffusion_model.", is_text_model=F
     elif arch_str not in TXT_ARCH_LIST and is_text_model:
         if type_str not in VIS_TYPE_LIST:
             raise ValueError(f"Unexpected text model architecture type in GGUF file: {arch_str!r}")
-    elif arch_str not in IMG_ARCH_LIST and not is_text_model:
+    elif arch_str not in _img_arch_list() and not is_text_model:
         raise ValueError(f"Unexpected architecture type in GGUF file: {arch_str!r}")
 
     if compat:
