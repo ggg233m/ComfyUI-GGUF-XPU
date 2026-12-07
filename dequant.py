@@ -1207,6 +1207,57 @@ def dequantize_blocks_IQ1_S(blocks, block_size, type_size, dtype=None):
 
     return (dl * (grid.reshape((n_blocks, -1, 4, 8)) + delta)).reshape((n_blocks, QK_K))
 
+# MXFP4 / NVFP4 quants
+# Both are micro-scaled 4-bit formats: a block carries one or four shared
+# exponent bytes plus packed E2M1 indices. The index table is the doubled E2M1
+# set, matching the convention gguf uses.
+_E2M1 = torch.tensor([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], dtype=torch.int8)
+
+def _e2m1_lookup(indices, device):
+    table = _E2M1.to(device)
+    return table[indices.to(torch.int64)]
+
+def dequantize_blocks_MXFP4(blocks, block_size, type_size, dtype=None):
+    n_blocks = blocks.shape[0]
+
+    e, qs = split_block_dims(blocks, 1)
+    # ggml_e8m0_to_fp32_half: below 2 the value is a subnormal 2^-126 scale.
+    e = e.to(torch.int32)
+    bits = torch.where(
+        e < 2,
+        torch.tensor(0x00200000, device=e.device, dtype=torch.int32) << e,
+        (e - 1) << 23,
+    )
+    d = bits.view(torch.float32).to(dtype)
+
+    qs = qs.reshape((n_blocks, 1, block_size // 2)) >> torch.tensor([0, 4], device=qs.device, dtype=torch.uint8).reshape((1, 2, 1))
+    qs = (qs & 0x0F).reshape((n_blocks, block_size))
+
+    return d * _e2m1_lookup(qs, qs.device).to(dtype)
+
+def dequantize_blocks_NVFP4(blocks, block_size, type_size, dtype=None):
+    n_blocks = blocks.shape[0]
+
+    # Four ue4m3 scales (bias 7), one per 16-value group, all halved.
+    d_bytes, qs = split_block_dims(blocks, 4)
+    e = d_bytes.view(torch.uint8).to(torch.int32)
+    exp = (e >> 3) & 0x0F
+    man = (e & 0x07).to(dtype)
+    raw = torch.where(
+        exp == 0,
+        man * 2.0 ** -9,
+        (1.0 + man / 8.0) * 2.0 ** (exp.to(dtype) - 7),
+    )
+    d = torch.where((e == 0) | (e == 0x7F), 0.0, raw * 0.5).reshape((n_blocks, 4, 1)).to(dtype)
+
+    # Each scale covers 16 values: the low nibbles then the high nibbles.
+    qs = qs.view(torch.uint8).reshape((n_blocks, 4, 8))
+    lo = qs & 0x0F
+    hi = qs >> 4
+    idx = torch.cat([lo, hi], dim=-1)
+
+    return (d * _e2m1_lookup(idx, qs.device).to(dtype)).reshape((n_blocks, block_size))
+
 dequantize_functions = {
     gguf.GGMLQuantizationType.BF16: dequantize_blocks_BF16,
     gguf.GGMLQuantizationType.Q8_0: dequantize_blocks_Q8_0,
@@ -1227,4 +1278,6 @@ dequantize_functions = {
     gguf.GGMLQuantizationType.IQ3_XXS: dequantize_blocks_IQ3_XXS,
     gguf.GGMLQuantizationType.IQ3_S: dequantize_blocks_IQ3_S,
     gguf.GGMLQuantizationType.IQ1_S: dequantize_blocks_IQ1_S,
+    gguf.GGMLQuantizationType.MXFP4: dequantize_blocks_MXFP4,
+    gguf.GGMLQuantizationType.NVFP4: dequantize_blocks_NVFP4,
 }

@@ -175,3 +175,27 @@ def test_bf16_sycl_matches_reference_at_odd_sizes():
         )
         actual = op(torch.from_numpy(blocks).to("xpu"), int(qtype), torch.float32).cpu()
         assert torch.equal(actual, expected), count
+
+# MXFP4/NVFP4 used to fall through to numpy, which bounces the block to the host.
+FP4_CASES = ("MXFP4", "NVFP4")
+
+
+@pytest.mark.parametrize("name", FP4_CASES)
+def test_fp4_quants_match_gguf_reference(name):
+    qtype = getattr(gguf.GGMLQuantizationType, name)
+    assert qtype in dequant.dequantize_functions
+    _, type_size = gguf.GGML_QUANT_SIZES[qtype]
+    rng = np.random.default_rng(11)
+    blocks = rng.integers(0, 256, size=(32, type_size), dtype=np.uint8)
+    # Keep the shared scale bytes finite; arbitrary bytes decode to inf/NaN.
+    if name == "NVFP4":
+        blocks[:, :4] = rng.integers(8, 15 * 8, size=(32, 4), dtype=np.uint8)
+    else:
+        blocks[:, 0] = rng.integers(100, 140, size=32, dtype=np.uint8)
+
+    expected = gguf.quants.dequantize(blocks, qtype).astype(np.float32).reshape(blocks.shape[0], -1)
+    actual = dequant.dequantize_functions[qtype](
+        torch.from_numpy(blocks), gguf.GGML_QUANT_SIZES[qtype][0], type_size, torch.float32
+    ).numpy()
+
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=0)
