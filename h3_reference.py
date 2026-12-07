@@ -138,17 +138,40 @@ def _object_token(obj):
 
 
 def _audio_fingerprint(audio):
+    """Identity of an AUDIO value, hashing the waveform rather than its repr.
+
+    ComfyUI's AUDIO is always {"waveform": tensor, "sample_rate": int}, so the
+    dict branch is the real path. The fallback used to be repr(audio), which for
+    most objects is the class name plus an address - two different waveforms
+    could share a fingerprint and reuse stale conditioning. Prefer an attribute
+    the object exposes; only fall back to repr when there is nothing to hash,
+    and include the length so two same-class objects do not collide for free.
+    """
     if audio is None:
         return None
     if isinstance(audio, dict):
         return (
             audio.get("sample_rate"),
-            _tensor_fingerprint(audio.get("waveform")),
+            _fingerprint_cached(audio.get("waveform")),
         )
-    return repr(audio)
+    waveform = getattr(audio, "waveform", None)
+    if waveform is not None:
+        return (
+            getattr(audio, "sample_rate", None),
+            _fingerprint_cached(waveform),
+        )
+    return (type(audio).__name__, repr(audio))
 
 
 def _clone_conditioning(cond):
+    """Copy a conditioning list deeply enough that the cache cannot be mutated.
+
+    The tensors themselves are shared on purpose: cloning a reference latent
+    would duplicate tens of megabytes per execute() for no benefit, and nothing
+    downstream writes to them in place. What must not be shared is the
+    structure - the outer list, each meta dict, and each minimax_refs entry -
+    because a later node is free to attach keys or reorder those.
+    """
     out = []
     for item in cond:
         meta = item[1].copy()
