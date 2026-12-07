@@ -460,6 +460,114 @@ class QuadrupleCLIPLoaderGGUF(CLIPLoaderGGUF):
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
         return (self.load_patcher(clip_paths, clip_type, self.load_data(clip_paths)),)
 
+class UnloadTextEncoderGGUF:
+    """Release a loaded GGUF text encoder and reclaim its memory.
+
+    ComfyUI keeps a model resident until something else needs the VRAM, so a
+    14.6 GB encoder that was only needed for one conditioning pass sits in the
+    card - and in RAM - for the rest of the graph. Dropping it explicitly costs
+    a reload if it is used again, which is why it is opt-in rather than
+    automatic.
+
+    Two modes:
+      aggressive=False  evict from VRAM, keep the CLIP object usable. The next
+                        encode reloads transparently; RAM may still hold the
+                        mmap-backed weights.
+      aggressive=True   also drop the reference, so gc can free the weights and
+                        the RAM with them. The returned clip is None - nothing
+                        downstream may use it.
+    """
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "clip": ("CLIP",),
+                "aggressive": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Also drop the CLIP reference so the weights leave RAM. "
+                               "The clip cannot be used afterwards; the output is None.",
+                }),
+            }
+        }
+
+    RETURN_TYPES = ("CLIP",)
+    RETURN_NAMES = ("clip",)
+    FUNCTION = "unload"
+    CATEGORY = "bootleg"
+    TITLE = "Unload Text Encoder (GGUF)"
+    DESCRIPTION = "Release a GGUF text encoder to reclaim VRAM (and optionally RAM)."
+
+    def unload(self, clip, aggressive=False):
+        import gc
+        import sys as _sys
+        import comfy.model_management as mm
+
+        # Wait for any in-flight transfer before dropping anything, otherwise the
+        # last copy can land after the buffers are gone.
+        mm.synchronize()
+
+        # ComfyUI caches node outputs, so two branches that both consume this
+        # loader receive the *same* CLIP object. Aggressive mode detaches the
+        # model from that object, which would break every other consumer - so
+        # refuse unless this call is provably the only one holding it.
+        #
+        # Reference count accounting: clip (argument), the caller's own binding,
+        # this frame, and getrefcount's own temporary. Anything beyond that means
+        # another branch still points at the object.
+        if aggressive:
+            _raw = _sys.getrefcount(clip)
+            refs = _raw - 4
+            if refs > 0:
+                raise ValueError(
+                    "Unload Text Encoder (GGUF): this CLIP is still referenced by "
+                    f"{refs} other branch(es). Aggressive unload would leave them "
+                    "holding a detached clip. Either connect aggressive=False, or "
+                    "make sure every other consumer of this CLIP has already run."
+                )
+
+        # Find the load records that belong to this clip. cond_stage_model is the
+        # model the record wraps, so identity comparison is enough.
+        target = getattr(clip, "cond_stage_model", None)
+        evicted = 0
+        for lm in list(mm.current_loaded_models):
+            inner = getattr(lm.model, "model", None)
+            if target is not None and inner is not target:
+                continue
+            if target is None:
+                name = type(inner).__name__
+                if "TEModel" not in name and "ClipModel" not in name:
+                    continue
+            mm.current_loaded_models.remove(lm)
+            try:
+                lm.model_unload(lm.model.loaded_size())
+            except Exception as exc:
+                logging.warning("[ComfyUI-GGUF] unload failed for %s: %s",
+                                type(inner).__name__, exc)
+            evicted += 1
+
+        if aggressive:
+            # Only reached when this call is the sole holder, so detaching cannot
+            # strand anyone. Dropping the patcher is what lets gc reclaim the
+            # weights; without it the CLIP object keeps the model alive and only
+            # the VRAM copy goes away.
+            try:
+                clip.patcher = None
+            except Exception:
+                pass
+            gc.collect()
+            mm.soft_empty_cache()
+            gc.collect()
+            logging.info("[ComfyUI-GGUF] text encoder released (aggressive): "
+                         "%d load record(s), weights dropped", evicted)
+            return (None,)
+
+        gc.collect()
+        mm.soft_empty_cache()
+        logging.info("[ComfyUI-GGUF] text encoder evicted from VRAM: "
+                     "%d load record(s); reloads on next use", evicted)
+        return (clip,)
+
 NODE_CLASS_MAPPINGS = {
     "UnetLoaderGGUF": UnetLoaderGGUF,
     "CLIPLoaderGGUF": CLIPLoaderGGUF,
@@ -467,5 +575,6 @@ NODE_CLASS_MAPPINGS = {
     "TripleCLIPLoaderGGUF": TripleCLIPLoaderGGUF,
     "QuadrupleCLIPLoaderGGUF": QuadrupleCLIPLoaderGGUF,
     "UnetLoaderGGUFAdvanced": UnetLoaderGGUFAdvanced,
+    "UnloadTextEncoderGGUF": UnloadTextEncoderGGUF,
 }
 
