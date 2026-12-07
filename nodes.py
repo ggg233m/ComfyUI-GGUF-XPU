@@ -293,6 +293,39 @@ def _reload_gguf_clip_patcher(clip_paths, clip_type, disable_dynamic=False):
     return clip.patcher
 
 
+_TE_CAP_ENV = "COMFY_TE_VRAM_CAP_GB"
+# Above this an encoder cannot leave room for activations on a 16 GB card, so an
+# unset cap means the pass spills into shared memory.
+_LARGE_ENCODER_BYTES = 12 * 1024 ** 3
+
+
+def _report_te_cap(ckpt_paths):
+    """Log the encoder VRAM cap, and warn when a large encoder has none.
+
+    The cap lives in an environment variable rather than a node input: the value
+    is a property of the machine, not of the workflow, and the load itself
+    happens in load_models_gpu() after this node has returned, so a widget here
+    could not reach it. Staying silent would leave the symptom - a slow encoder
+    pass - with no pointer to the cause.
+    """
+    cap = os.environ.get(_TE_CAP_ENV, "").strip()
+    try:
+        total = sum(os.path.getsize(x) for x in ckpt_paths if x and os.path.exists(x))
+    except OSError:
+        total = 0
+    if cap:
+        logging.info("[ComfyUI-GGUF] %s=%s (encoder %.0f MB)", _TE_CAP_ENV, cap, total / (1024 ** 2))
+        return
+    if total > _LARGE_ENCODER_BYTES:
+        logging.warning(
+            "[ComfyUI-GGUF] %.0f MB text encoder with %s unset: it will try to keep the "
+            "whole weight set resident and leave no room for activations, which roughly "
+            "doubles the encoder pass. Set %s to about 10 on a 16 GB card - see "
+            "ComfyUI-OmniXPU/docs/INSTALL.md for the measured sweep.",
+            total / (1024 ** 2), _TE_CAP_ENV, _TE_CAP_ENV,
+        )
+
+
 class CLIPLoaderGGUF:
     @classmethod
     def INPUT_TYPES(s):
@@ -352,6 +385,7 @@ class CLIPLoaderGGUF:
 
     def load_clip(self, clip_name, type="stable_diffusion"):
         clip_path = folder_paths.get_full_path("clip", clip_name)
+        _report_te_cap([clip_path])
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
         return (self.load_patcher([clip_path], clip_type, self.load_data([clip_path])),)
 
@@ -374,6 +408,7 @@ class DualCLIPLoaderGGUF(CLIPLoaderGGUF):
         clip_path1 = folder_paths.get_full_path("clip", clip_name1)
         clip_path2 = folder_paths.get_full_path("clip", clip_name2)
         clip_paths = (clip_path1, clip_path2)
+        _report_te_cap(clip_paths)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
         return (self.load_patcher(clip_paths, clip_type, self.load_data(clip_paths)),)
 
@@ -396,6 +431,7 @@ class TripleCLIPLoaderGGUF(CLIPLoaderGGUF):
         clip_path2 = folder_paths.get_full_path("clip", clip_name2)
         clip_path3 = folder_paths.get_full_path("clip", clip_name3)
         clip_paths = (clip_path1, clip_path2, clip_path3)
+        _report_te_cap(clip_paths)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
         return (self.load_patcher(clip_paths, clip_type, self.load_data(clip_paths)),)
 
@@ -420,6 +456,7 @@ class QuadrupleCLIPLoaderGGUF(CLIPLoaderGGUF):
         clip_path3 = folder_paths.get_full_path("clip", clip_name3)
         clip_path4 = folder_paths.get_full_path("clip", clip_name4)
         clip_paths = (clip_path1, clip_path2, clip_path3, clip_path4)
+        _report_te_cap(clip_paths)
         clip_type = getattr(comfy.sd.CLIPType, type.upper(), comfy.sd.CLIPType.STABLE_DIFFUSION)
         return (self.load_patcher(clip_paths, clip_type, self.load_data(clip_paths)),)
 
