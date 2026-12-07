@@ -20,7 +20,11 @@ using bf16_t = sycl::ext::oneapi::bfloat16;
 // GGML quantization type IDs (matches gguf.GGMLQuantizationType).
 constexpr int64_t GGML_TYPE_Q4_0   = 2;
 constexpr int64_t GGML_TYPE_Q4_1   = 3;
+constexpr int64_t GGML_TYPE_Q5_0   = 6;
+constexpr int64_t GGML_TYPE_Q5_1   = 7;
 constexpr int64_t GGML_TYPE_Q8_0   = 8;
+constexpr int64_t GGML_TYPE_Q2_K   = 10;
+constexpr int64_t GGML_TYPE_Q3_K   = 11;
 constexpr int64_t GGML_TYPE_Q4_K   = 12;
 constexpr int64_t GGML_TYPE_Q5_K   = 13;
 constexpr int64_t GGML_TYPE_Q6_K   = 14;
@@ -47,6 +51,13 @@ static inline uint16_t load_u16_le(const uint8_t* p) {
   return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
 }
 
+static inline uint32_t load_u32_le(const uint8_t* p) {
+  return static_cast<uint32_t>(p[0]) |
+         (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) |
+         (static_cast<uint32_t>(p[3]) << 24);
+}
+
 template <typename OutT>
 static inline OutT cast_out(float v) {
   return static_cast<OutT>(v);
@@ -61,6 +72,10 @@ template <typename OutT> struct DequantQ80Kernel;
 template <typename OutT> struct DequantQ40Kernel;
 template <typename OutT> struct DequantQ41Kernel;
 template <typename OutT> struct DequantIQ4NLKernel;
+template <typename OutT> struct DequantQ50Kernel;
+template <typename OutT> struct DequantQ51Kernel;
+template <typename OutT> struct DequantQ2KKernel;
+template <typename OutT> struct DequantQ3KKernel;
 
 // ---------------------------------------------------------------------------
 // IQ4_XS: 256 elements / 136 bytes per block.
@@ -405,6 +420,181 @@ void launch_iq4_nl(const uint8_t* src, OutT* dst, int64_t nBlocks,
   });
 }
 
+// ---------------------------------------------------------------------------
+// Q5_0: 32 elements / 22 bytes per block.
+// Layout: [0..1] fp16 d, [2..5] u32 qh, [6..21] u8 qs[16].
+// Geometry: same 8-blocks-per-WG layout as Q4_0. Lane handles lane and lane+16;
+// the low/high nibble picks the element and bit `lane` of qh supplies the fifth bit.
+// ---------------------------------------------------------------------------
+template <typename OutT>
+void launch_q5_0(const uint8_t* src, OutT* dst, int64_t nBlocks,
+                 sycl::queue& q) {
+  constexpr int SG = 16;
+  constexpr int WG = 128;
+  constexpr int kBlocksPerWG = WG / SG;
+  constexpr int64_t kTypeSize = 22;
+  const int64_t nGroups = (nBlocks + kBlocksPerWG - 1) / kBlocksPerWG;
+  const int64_t launchGroups = nGroups < kMaxGroups ? nGroups : kMaxGroups;
+  const size_t globalSize = static_cast<size_t>(launchGroups) * WG;
+  q.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for<DequantQ50Kernel<OutT>>(
+        sycl::nd_range<1>(sycl::range<1>(globalSize), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+          const int lid = static_cast<int>(item.get_local_linear_id());
+          const int sub = lid >> 4;
+          const int lane = lid & 15;
+          for (int64_t g = static_cast<int64_t>(item.get_group_linear_id());
+               g < nGroups; g += launchGroups) {
+            const int64_t blk = g * kBlocksPerWG + sub;
+            if (blk >= nBlocks) continue;
+            const uint8_t* b = src + blk * kTypeSize;
+            const float d = load_fp16_le(b);
+            const uint32_t qh = load_u32_le(b + 2);
+            const uint8_t qb = b[6 + lane];
+
+            const int xh0 = (qh >> lane) & 1;
+            const int xh1 = (qh >> (lane + 16)) & 1;
+            const int x0 = ((qb & 0x0F) | (xh0 << 4)) - 16;
+            const int x1 = ((qb >> 4) | (xh1 << 4)) - 16;
+
+            OutT* out = dst + (blk << 5);
+            out[lane] = cast_out<OutT>(d * static_cast<float>(x0));
+            out[lane + 16] = cast_out<OutT>(d * static_cast<float>(x1));
+          }
+        });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Q5_1: 32 elements / 24 bytes per block.
+// Layout: [0..1] fp16 d, [2..3] fp16 m, [4..7] u32 qh, [8..23] u8 qs[16].
+// ---------------------------------------------------------------------------
+template <typename OutT>
+void launch_q5_1(const uint8_t* src, OutT* dst, int64_t nBlocks,
+                 sycl::queue& q) {
+  constexpr int SG = 16;
+  constexpr int WG = 128;
+  constexpr int kBlocksPerWG = WG / SG;
+  constexpr int64_t kTypeSize = 24;
+  const int64_t nGroups = (nBlocks + kBlocksPerWG - 1) / kBlocksPerWG;
+  const int64_t launchGroups = nGroups < kMaxGroups ? nGroups : kMaxGroups;
+  const size_t globalSize = static_cast<size_t>(launchGroups) * WG;
+  q.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for<DequantQ51Kernel<OutT>>(
+        sycl::nd_range<1>(sycl::range<1>(globalSize), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+          const int lid = static_cast<int>(item.get_local_linear_id());
+          const int sub = lid >> 4;
+          const int lane = lid & 15;
+          for (int64_t g = static_cast<int64_t>(item.get_group_linear_id());
+               g < nGroups; g += launchGroups) {
+            const int64_t blk = g * kBlocksPerWG + sub;
+            if (blk >= nBlocks) continue;
+            const uint8_t* b = src + blk * kTypeSize;
+            const float d = load_fp16_le(b);
+            const float m = load_fp16_le(b + 2);
+            const uint32_t qh = load_u32_le(b + 4);
+            const uint8_t qb = b[8 + lane];
+
+            const int x0 = (qb & 0x0F) | (((qh >> lane) & 1) << 4);
+            const int x1 = (qb >> 4) | (((qh >> (lane + 16)) & 1) << 4);
+
+            OutT* out = dst + (blk << 5);
+            out[lane] = cast_out<OutT>(d * static_cast<float>(x0) + m);
+            out[lane + 16] = cast_out<OutT>(d * static_cast<float>(x1) + m);
+          }
+        });
+  });
+}
+// ---------------------------------------------------------------------------
+// Q2_K: 256 elements / 84 bytes per block.
+// Layout: [0..15] u8 scales[16], [16..79] u8 qs[64], [80..81] fp16 d,
+//         [82..83] fp16 dmin.
+// Geometry: 16 sub-blocks of 16 elements -> WG=256 (16 sub-groups), one
+// work-group per block, one lane per element of its 16-element chunk.
+// ---------------------------------------------------------------------------
+template <typename OutT>
+void launch_q2_k(const uint8_t* src, OutT* dst, int64_t nBlocks,
+                 sycl::queue& q) {
+  constexpr int SG = 16;
+  constexpr int WG = 256;
+  constexpr int64_t kTypeSize = 84;
+  const int64_t launchGroups = nBlocks < kMaxGroups ? nBlocks : kMaxGroups;
+  const size_t globalSize = static_cast<size_t>(launchGroups) * WG;
+  q.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for<DequantQ2KKernel<OutT>>(
+        sycl::nd_range<1>(sycl::range<1>(globalSize), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+          const int lid = static_cast<int>(item.get_local_linear_id());
+          const int j = lid >> 4;    // 0..15 -> 16-element chunk
+          const int lane = lid & 15; // 0..15
+          for (int64_t blk = static_cast<int64_t>(item.get_group_linear_id());
+               blk < nBlocks; blk += launchGroups) {
+            const uint8_t* b = src + blk * kTypeSize;
+            const uint8_t sc = b[j];
+            const float d = load_fp16_le(b + 80);
+            const float dmin = load_fp16_le(b + 82);
+            const float dl = d * static_cast<float>(sc & 0x0F);
+            const float ml = dmin * static_cast<float>(sc >> 4);
+
+            // qs holds 4 bytes per 16-element chunk, one byte per 4 elements,
+            // so element `lane` lives in byte (lane >> 2) at shift 2*(lane & 3).
+            const uint8_t qb = b[16 + ((j >> 3) << 5) + ((j & 1) << 4) + lane];
+            const int q = (qb >> (((j >> 1) & 3) << 1)) & 0x03;
+
+            OutT* out = dst + (blk << 8) + (j << 4);
+            out[lane] = cast_out<OutT>(dl * static_cast<float>(q) - ml);
+          }
+        });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Q3_K: 256 elements / 110 bytes per block.
+// Layout: [0..31] u8 hmask[32], [32..95] u8 qs[64], [96..107] u8 scales[12],
+//         [108..109] fp16 d.
+// Geometry: as Q2_K. The top scale bit comes from a 2-bit packed table and the
+// sign is carried by hmask: an unset bit means the value is negative.
+// ---------------------------------------------------------------------------
+template <typename OutT>
+void launch_q3_k(const uint8_t* src, OutT* dst, int64_t nBlocks,
+                 sycl::queue& q) {
+  constexpr int SG = 16;
+  constexpr int WG = 256;
+  constexpr int64_t kTypeSize = 110;
+  const int64_t launchGroups = nBlocks < kMaxGroups ? nBlocks : kMaxGroups;
+  const size_t globalSize = static_cast<size_t>(launchGroups) * WG;
+  q.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for<DequantQ3KKernel<OutT>>(
+        sycl::nd_range<1>(sycl::range<1>(globalSize), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+          const int lid = static_cast<int>(item.get_local_linear_id());
+          const int j = lid >> 4;
+          const int lane = lid & 15;
+          for (int64_t blk = static_cast<int64_t>(item.get_group_linear_id());
+               blk < nBlocks; blk += launchGroups) {
+            const uint8_t* b = src + blk * kTypeSize;
+            const uint8_t* sc = b + 96;
+            const float d = load_fp16_le(b + 108);
+
+            // 16 six-bit scales packed into 12 bytes; each scale is signed.
+            const int lo = (sc[j & 7] >> ((j >> 3) << 2)) & 0x0F;
+            const int hi = (sc[8 + (j & 3)] >> ((j >> 2) << 1)) & 0x03;
+            const float dl = d * static_cast<float>((lo | (hi << 4)) - 32);
+
+            const uint8_t qb = b[32 + ((j >> 3) << 5) + ((j & 1) << 4) + lane];
+            const int ql = (qb >> (((j >> 1) & 3) << 1)) & 0x03;
+            // hmask runs over two 16-byte halves; bit j/2 of the byte at
+            // lane + 16*(j&1) carries the sign of chunk j.
+            const int hb = (b[((j & 1) << 4) + lane] >> (j >> 1)) & 1;
+            const int q = ql - (1 - hb) * 4;
+
+            OutT* out = dst + (blk << 8) + (j << 4);
+            out[lane] = cast_out<OutT>(dl * static_cast<float>(q));
+          }
+        });
+  });
+}
 template <typename OutT>
 void dispatch_qtype(int64_t qtype, const uint8_t* src, OutT* dst,
                     int64_t nBlocks, sycl::queue& q) {
@@ -417,6 +607,10 @@ void dispatch_qtype(int64_t qtype, const uint8_t* src, OutT* dst,
     case GGML_TYPE_Q4_0:   launch_q4_0<OutT>(src, dst, nBlocks, q);   break;
     case GGML_TYPE_Q4_1:   launch_q4_1<OutT>(src, dst, nBlocks, q);   break;
     case GGML_TYPE_IQ4_NL: launch_iq4_nl<OutT>(src, dst, nBlocks, q); break;
+    case GGML_TYPE_Q5_0:   launch_q5_0<OutT>(src, dst, nBlocks, q);   break;
+    case GGML_TYPE_Q5_1:   launch_q5_1<OutT>(src, dst, nBlocks, q);   break;
+    case GGML_TYPE_Q2_K:   launch_q2_k<OutT>(src, dst, nBlocks, q);   break;
+    case GGML_TYPE_Q3_K:   launch_q3_k<OutT>(src, dst, nBlocks, q);   break;
     default:
       TORCH_CHECK(false, "comfyui_gguf_xpu: unsupported qtype ", qtype);
   }
@@ -439,6 +633,10 @@ at::Tensor dequantize_xpu(const at::Tensor& blocks, int64_t qtype,
     case GGML_TYPE_Q4_0:   blockSize = 32;  expectedTypeSize = 18;  break;
     case GGML_TYPE_Q4_1:   blockSize = 32;  expectedTypeSize = 20;  break;
     case GGML_TYPE_IQ4_NL: blockSize = 32;  expectedTypeSize = 18;  break;
+    case GGML_TYPE_Q5_0:   blockSize = 32;  expectedTypeSize = 22;  break;
+    case GGML_TYPE_Q5_1:   blockSize = 32;  expectedTypeSize = 24;  break;
+    case GGML_TYPE_Q2_K:   blockSize = 256; expectedTypeSize = 84;  break;
+    case GGML_TYPE_Q3_K:   blockSize = 256; expectedTypeSize = 110; break;
     default:
       TORCH_CHECK(false, "comfyui_gguf_xpu: unsupported qtype ", qtype);
   }

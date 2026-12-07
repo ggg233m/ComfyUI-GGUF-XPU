@@ -116,3 +116,39 @@ def test_deepstack_single_tap_is_not_guessed():
 def test_image_arch_list_tracks_comfy_registry():
     assert "krea2" in loader.IMG_ARCH_LIST
     assert {"flux", "qwen_image", "wan", "sd1", "sdxl", "sd3", "aura", "hyvid"} <= loader.IMG_ARCH_LIST
+
+# Q5_0/Q5_1/Q2_K/Q3_K gained native SYCL kernels; check they agree bit for bit
+# with the torch implementations that were verified against gguf itself.
+SYCL_CASES = ("Q5_0", "Q5_1", "Q2_K", "Q3_K")
+
+
+def _sycl_op():
+    if not torch.xpu.is_available():
+        pytest.skip("no XPU device")
+    op = dequant._get_xpu_sycl_op()
+    if op is None:
+        pytest.skip("native SYCL dequant kernel not loaded")
+    return op
+
+
+@pytest.mark.parametrize("name", SYCL_CASES)
+def test_sycl_kernel_matches_torch_reference(name):
+    op = _sycl_op()
+    qtype = getattr(gguf.GGMLQuantizationType, name)
+    assert qtype in dequant._XPU_SYCL_QTYPES
+    blocks, block_size, type_size = _blocks(qtype)
+    blocks = torch.from_numpy(blocks)
+
+    expected = dequant.dequantize_functions[qtype](
+        blocks, block_size, type_size, torch.float32
+    )
+    actual = op(blocks.to("xpu"), int(qtype), torch.float32).cpu()
+
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("name", SYCL_CASES)
+def test_sycl_route_is_registered_for_new_types(name):
+    # dequantize() only reaches the kernel when the type is in both allow-lists.
+    qtype = getattr(gguf.GGMLQuantizationType, name)
+    assert qtype in dequant._XPU_SYCL_QTYPES
