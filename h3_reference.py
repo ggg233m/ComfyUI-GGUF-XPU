@@ -54,27 +54,32 @@ def _fingerprint_cached(tensor):
     """_tensor_fingerprint memoised on the tensor object.
 
     Hashing a multi-GiB reference video is affordable once but not on every
-    execute() of a two-pass workflow. The cache lives on the tensor itself, so
-    it dies with the tensor and can never outlive the data it describes, and it
-    is keyed on _version so an in-place edit to the same tensor (an upstream
-    node resizing or overwriting a cached IMAGE) re-hashes instead of reusing
-    the fingerprint of the old contents.
+    execute() of a two-pass workflow. The memo lives on the tensor itself, so it
+    dies with the tensor and can never outlive the data it describes, and it is
+    keyed on _version so an in-place edit to the same tensor (an upstream node
+    resizing or overwriting a cached IMAGE) re-hashes instead of reusing the
+    fingerprint of the old contents.
 
-    Cost, measured on this machine: blake2b runs at about 0.4 GiB/s, so a 1 GiB
-    reference video takes ~2.7 s and a 4 GiB one ~10.7 s. A cache hit costs
-    microseconds. That is the trade: correctness over the first call, nothing
-    on every call after.
+    Only tensors with a version counter are memoised. Measured here, blake2b
+    runs at about 450 MiB/s, so a 370 MiB reference video costs ~0.8 s per pass
+    and ~0.01 ms on a memo hit. Inference tensors pay that per execute(), which
+    is the price of not being able to detect an edit at all; ordinary tensors
+    pay it once.
     """
     if tensor is None:
         return None
-    # Inference tensors (created under torch.inference_mode) do not track a
-    # version counter, so touching _version raises. They are immutable for the
-    # lifetime of the node anyway, so hash them once and cache without a
-    # version key.
+    # Inference tensors (created under torch.inference_mode, which is how
+    # ComfyUI runs every node) do not track a version counter, so there is no
+    # way to tell whether their contents changed since the last call. Caching
+    # the digest on one would freeze it at the first value it ever had, and a
+    # later node editing that IMAGE in place - which inference mode allows -
+    # would silently reuse the old fingerprint and return stale conditioning.
+    # Hash them on every call instead: the memo below only covers tensors whose
+    # version counter actually proves the contents did not change.
     try:
         version = tensor._version
     except RuntimeError:
-        version = None
+        return _tensor_fingerprint(tensor)
     cached = getattr(tensor, "_gguf_fp", None)
     if cached is not None and cached[0] == version:
         return cached[1]
