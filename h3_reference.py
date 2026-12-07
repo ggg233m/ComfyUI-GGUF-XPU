@@ -66,6 +66,70 @@ def _clone_conditioning(cond):
     return out
 
 
+class _ScopedGGUFClip:
+    """A stand-in for a CLIP object that owns the GGUF encoder for one encode.
+
+    Upstream execute() calls clip.tokenize(...) and then
+    clip.encode_from_tokens_scheduled(...) as two separate statements, so the
+    encoder has to stay alive across both. Holding it here keeps that lifetime
+    explicit and lets us release it deterministically afterwards, instead of
+    leaving a 32B text encoder resident for the rest of the graph.
+
+    Only the two methods upstream actually calls are implemented; anything else
+    is forwarded so a future upstream change fails loudly rather than silently.
+    """
+
+    def __init__(self, path):
+        self._path = path
+        self._encoder = None
+        self._model_ref = None
+
+    def _load(self):
+        loader = CLIPLoaderGGUF()
+        encoder = loader.load_patcher(
+            [self._path], comfy.sd.CLIPType.MINIMAX, loader.load_data([self._path]))
+        self._encoder = encoder
+        self._model_ref = weakref.ref(encoder.cond_stage_model)
+        return encoder
+
+    def tokenize(self, prompt, **kwargs):
+        return self._load().tokenize(prompt, **kwargs)
+
+    def encode_from_tokens_scheduled(self, tokens, **kwargs):
+        encoder = self._encoder
+        if encoder is None:
+            raise RuntimeError("encode_from_tokens_scheduled called before tokenize")
+        completed = False
+        try:
+            cond = encoder.encode_from_tokens_scheduled(tokens, **kwargs)
+            completed = True
+        finally:
+            # Wait for the transfer to land before dropping the model: ComfyUI's
+            # weakref finaliser then cleans the load record without copying the
+            # XPU weights back to host RAM.
+            try:
+                mm.synchronize()
+            finally:
+                self._encoder = None
+                del encoder
+                gc.collect()
+                mm.soft_empty_cache()
+            if completed:
+                if self._model_ref is not None and self._model_ref() is None:
+                    logging.info("[H3 scoped GGUF] encoder released, conditioning kept")
+                else:
+                    logging.warning("[H3 scoped GGUF] a model reference survived the encode")
+        return cond
+
+    def __getattr__(self, name):
+        encoder = self._encoder
+        if encoder is None:
+            raise AttributeError(
+                f"{type(self).__name__} has no {name!r} before tokenize(); "
+                "upstream execute() called an unexpected CLIP method")
+        return getattr(encoder, name)
+
+
 class MiniMaxH3ReferenceToVideoScopedGGUF(MiniMaxH3ReferenceToVideo):
     TITLE = "MiniMax H3 Reference to Video (Scoped GGUF)"
 
@@ -144,21 +208,19 @@ class MiniMaxH3ReferenceToVideoScopedGGUF(MiniMaxH3ReferenceToVideo):
         )
 
     @classmethod
-    def execute(
-        cls,
-        clip,
-        prompt,
-        width,
-        height,
-        length,
-        ref_image_size="match",
-        vae=None,
-        audio_vae=None,
-        ref_images=None,
-        ref_videos=None,
-        ref_video_audios=None,
-        ref_audios=None,
-    ) -> io.NodeOutput:
+    def execute(cls, clip, prompt, width, height, length, ref_image_size="match",
+                vae=None, audio_vae=None, ref_images=None, ref_videos=None,
+                ref_video_audios=None, ref_audios=None) -> io.NodeOutput:
+        """Same as upstream, but the encoder is scoped to this node.
+
+        Upstream takes a CLIP object, so a 32B GGUF encoder has to be loaded up
+        front and stays resident through sampling. Here `clip` is a filename and
+        _ScopedGGUFClip loads the encoder on first use, then releases it once the
+        conditioning is produced - before any sampling happens.
+
+        The reference-conditioning cache sits on top: a second pass with identical
+        inputs skips both the VAE encode and the text encode entirely.
+        """
         cache_enabled = os.environ.get("COMFYUI_GGUF_H3_REF_CACHE", "1").strip().lower() not in (
             "0", "false", "no", "off",
         )
@@ -171,13 +233,17 @@ class MiniMaxH3ReferenceToVideoScopedGGUF(MiniMaxH3ReferenceToVideo):
             )
             if _LAST_REF_CACHE["key"] == cache_key and _LAST_REF_CACHE["cond"] is not None:
                 logging.info(
-                    "[H3 scoped GGUF] 命中参考条件缓存（跳过重复 VAE 与 32B 编码，目标画布 %dx%d）",
+                    "[H3 scoped GGUF] reference cache hit (skipped VAE + 32B encode, %dx%d)",
                     width, height,
                 )
                 return io.NodeOutput(_clone_conditioning(_LAST_REF_CACHE["cond"]), latent)
 
+        path = folder_paths.get_full_path_or_raise("clip_gguf", clip)
+        if not path.lower().endswith(".gguf"):
+            raise ValueError("MiniMax H3 reference encoding needs a GGUF text encoder")
+
         out = super().execute(
-            clip=clip,
+            clip=_ScopedGGUFClip(path),
             prompt=prompt,
             width=width,
             height=height,
@@ -195,31 +261,3 @@ class MiniMaxH3ReferenceToVideoScopedGGUF(MiniMaxH3ReferenceToVideo):
             _LAST_REF_CACHE["key"] = cache_key
             _LAST_REF_CACHE["cond"] = _clone_conditioning(cond_val)
         return out
-
-    @classmethod
-    def encode_reference(cls, clip, prompt, ref_items):
-        path = folder_paths.get_full_path_or_raise("clip_gguf", clip)
-        if not path.lower().endswith(".gguf"):
-            raise ValueError("MiniMax H3 引用编码需要 GGUF 文本编码器")
-        loader = CLIPLoaderGGUF()
-        encoder = loader.load_patcher([path], comfy.sd.CLIPType.MINIMAX, loader.load_data([path]))
-        model_ref = weakref.ref(encoder.cond_stage_model)
-        completed = False
-        try:
-            cond = super().encode_reference(encoder, prompt, ref_items)
-            completed = True
-        finally:
-            # 等编码传输完成，再释放此节点独占的模型。ComfyUI 的弱引用
-            # 终结器会清理加载记录，不必把整套 XPU 权重临时拷回 RAM。
-            try:
-                mm.synchronize()
-            finally:
-                del encoder
-                gc.collect()
-                mm.soft_empty_cache()
-            if completed:
-                if model_ref() is None:
-                    logging.info("[H3 scoped GGUF] 编码器已释放，保留条件张量")
-                else:
-                    logging.warning("[H3 scoped GGUF] 编码结束后仍有模型引用")
-        return cond
