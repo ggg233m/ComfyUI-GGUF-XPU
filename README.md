@@ -95,36 +95,65 @@ device's IP version rather than its product name:
 Matching on IP version rather than on the marketing name is what lets one binary
 cover a whole family: every Battlemage part shares 20.1, so `bmg` alone is
 enough. `ocloc ids dg2` and `ocloc ids bmg` report these numbers, and
-`torch.xpu.get_device_properties(0).version` returns the same string.
+`torch.xpu.get_device_properties(torch.xpu.current_device()).version` returns the
+same string. The active device is the one queried, not device 0, so a machine
+with integrated graphics at index 0 still selects the build for the GPU doing the
+work.
 
 All three builds ship prebuilt, so a clone works without oneAPI. They bind to the
-torch ABI they were compiled against, which means a torch upgrade can leave them
-stale. Rebuild after one:
+torch ABI they were compiled against, though that ABI has proven wider than the
+version number suggests - a kernel built against 2.15.0 loads and runs correctly
+on 2.13.0. Rebuild when the log shows a load failure:
 
 ```bat
 cd custom_nodes\ComfyUI-GGUF\xpu_dequant
 build_xpu_dequant.bat
 ```
 
-Set `TORCH_PATH` first if the script cannot find torch on its own.
+Set `TORCH_PATH` first if the script cannot find torch on its own. Builds are
+reproducible: unchanged sources produce byte-identical `.pyd` files, so a
+committed binary only changes when the code does.
 
-A stale build fails to load, and the loader falls back to SPIR-V and then to the
-PyTorch path, so a mismatch costs startup time and never correctness. To make
-that traceable, each kernel records the toolchain it was built with and the
-startup log prints it next to the running torch:
+Rebuilding all three takes a few minutes. A single target can be built by editing
+the script, or by invoking the compiler directly with the same flags and
+`-Xs "-device dg2"` / `-Xs "-device bmg"` for the AOT variants.
+
+A build that does not load - stale after a torch change, corrupt, or absent -
+falls back to SPIR-V and then to the PyTorch path, so a mismatch costs startup
+time and never correctness. A build for the wrong GPU architecture behaves
+differently: it loads and registers, then compiles its embedded SPIR-V on the
+first call, which also costs startup time and nothing else.
+
+To make both traceable, each kernel records the toolchain it was built with and
+the startup log prints it next to the running torch:
 
 ```
 loaded native SYCL GGUF dequant (gguf_dequant_xpu_dg2.pyd,
-  built for torch 2.15.0 msvc=1944 stl_debug=0 built=Dec  8 2026 19:05:32;
-  running torch 2.15.0+xpu)
+  built for torch 2.15.0 msvc=1944 stl_debug=0; running torch 2.15.0+xpu)
 ```
 
-If the two torch versions differ, rebuild. A load failure is logged the same way,
-with the running torch appended to the error.
+If the two torch versions differ, rebuild. `built=` only appears in a build made
+with `COMFYUI_GGUF_BUILD_STAMP` defined; ordinary rebuilds leave it out so that
+two builds of unchanged sources are byte-identical and a shipped `.pyd` diff
+only ever shows real changes.
+
+A build that fails to load is reported before the fallback succeeds, with the
+running torch appended to the reason:
+
+```
+ComfyUI-GGUF: fell back after gguf_dequant_xpu_dg2.pyd: Could not load this
+  library: ... (running torch 2.16.0+xpu)
+ComfyUI-GGUF: loaded native SYCL GGUF dequant (gguf_dequant_xpu_spir64.pyd, ...)
+```
 
 That ~2.7 s is a one-off startup cost per process, not per step, so it does not
-affect steady-state throughput. It is paid again on every ComfyUI restart
-unless the SYCL persistent cache is enabled:
+affect steady-state throughput. The kernels themselves are equally fast once
+compiled - on an A770, Q8_0 over a 5376x28672 tensor takes 2.61 ms through the
+SYCL kernel against 8.66 ms through the PyTorch fallback, and the AOT and SPIR-V
+builds produce bit-identical output.
+
+The compile is paid again on every ComfyUI restart unless the SYCL persistent
+cache is enabled:
 
 ```bash
 # Linux / macOS
@@ -145,7 +174,8 @@ them once, when it creates the XPU context during `import torch`, so setting
 them from inside a custom node has no effect. Put them in the launcher script or
 the environment, not in Python.
 
-Devices that load the DG2 build already start in ~9 ms and do not need this.
+Devices that load a matching AOT build already start in ~9 ms and need neither
+cache.
 
 ### Integration test
 
