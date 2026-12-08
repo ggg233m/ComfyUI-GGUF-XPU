@@ -79,6 +79,46 @@ from comfy_kitchen import get_gguf_route_diagnostics
 print(get_gguf_route_diagnostics())
 ```
 
+### Native SYCL dequant kernel
+
+`COMFYUI_GGUF_XPU_SYCL` (default `1`) selects the plugin's own SYCL
+dequantization kernel, `xpu_dequant/gguf_dequant_xpu_*.pyd`, ahead of the
+PyTorch fallback. Two builds are shipped and exactly one is loaded per process:
+
+| Build | Targets | First call |
+|-------|---------|------------|
+| `gguf_dequant_xpu_dg2.pyd` | Xe-HPG / Arc A-series (A770, A750, A580, A380, A310) | ~9 ms |
+| `gguf_dequant_xpu_spir64.pyd` | any Intel GPU | ~2.7 s, then ~9 ms once cached |
+
+The DG2 build is AOT-compiled for Xe-HPG and is preferred when the device name
+matches. Everything else - Xe2 / Battlemage (B580, BMG) included - falls back to
+the portable SPIR-V build, which JIT-compiles its kernel on the first call.
+
+That ~2.7 s is a one-off startup cost per process, not per step, so it does not
+affect steady-state throughput. It is paid again on every ComfyUI restart
+unless the SYCL persistent cache is enabled:
+
+```bash
+# Linux / macOS
+export SYCL_CACHE_PERSISTENT=1
+export SYCL_CACHE_DIR="$HOME/.cache/sycl"
+
+# Windows
+set SYCL_CACHE_PERSISTENT=1
+set SYCL_CACHE_DIR=G:\sycl_cache
+```
+
+With the cache enabled the second process reports ~9 ms instead of ~2.7 s, which
+makes the JIT build match the AOT build. Without it the runtime compiles on
+every start and writes nothing to disk.
+
+These variables must be set **before ComfyUI starts**. The SYCL runtime reads
+them once, when it creates the XPU context during `import torch`, so setting
+them from inside a custom node has no effect. Put them in the launcher script or
+the environment, not in Python.
+
+Devices that load the DG2 build already start in ~9 ms and do not need this.
+
 ### Integration test
 
 ```bash
