@@ -171,6 +171,11 @@ cython_debug/
 #   gguf_dequant_xpu_spir64.pyd  SPIR-V, JIT at runtime, any Intel GPU
 # Rebuild both with xpu_dequant/build_xpu_dequant.bat.
 #
+# gguf_dequant_xpu_bmg.pyd (AOT for Arc B-series) is deliberately NOT shipped:
+# it binds to the torch ABI it was compiled against, and the machine that builds
+# the release usually runs a different one. Battlemage users build it locally with
+# the same script and get the AOT startup instead of the JIT one.
+#
 # *.py[cod] above matches .pyd too, so the two shipped kernels need an explicit
 # un-ignore. Intermediates (.obj/.lib/.exp) stay out of the tree.
 xpu_dequant/*.obj

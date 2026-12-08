@@ -83,16 +83,37 @@ print(get_gguf_route_diagnostics())
 
 `COMFYUI_GGUF_XPU_SYCL` (default `1`) selects the plugin's own SYCL
 dequantization kernel, `xpu_dequant/gguf_dequant_xpu_*.pyd`, ahead of the
-PyTorch fallback. Two builds are shipped and exactly one is loaded per process:
+PyTorch fallback. Exactly one build is loaded per process, chosen by the GPU's IP
+version rather than its product name:
 
-| Build | Targets | First call |
-|-------|---------|------------|
-| `gguf_dequant_xpu_dg2.pyd` | Xe-HPG / Arc A-series (A770, A750, A580, A380, A310) | ~9 ms |
-| `gguf_dequant_xpu_spir64.pyd` | any Intel GPU | ~2.7 s, then ~9 ms once cached |
+| Build | IP version | Targets | First call |
+|-------|-----------|---------|------------|
+| `gguf_dequant_xpu_dg2.pyd` | 12.55 | Xe-HPG / Arc A-series (A770, A750, A580, A380, A310) | ~9 ms |
+| `gguf_dequant_xpu_bmg.pyd` | 20.1 | Xe2 / Battlemage (B580, B570, B770, ...) | ~9 ms |
+| `gguf_dequant_xpu_spir64.pyd` | any | any Intel GPU | ~2.7 s, then ~9 ms once cached |
 
-The DG2 build is AOT-compiled for Xe-HPG and is preferred when the device name
-matches. Everything else - Xe2 / Battlemage (B580, BMG) included - falls back to
-the portable SPIR-V build, which JIT-compiles its kernel on the first call.
+Matching on IP version rather than on the marketing name is what lets one binary
+cover a whole family: every Battlemage part shares 20.1, so `bmg` alone is
+enough. `ocloc ids dg2` and `ocloc ids bmg` report these numbers, and
+`torch.xpu.get_device_properties(0).version` returns the same string.
+
+Only the DG2 and SPIR-V builds are shipped. The Battlemage build is not, because
+it binds to the torch ABI it was compiled against and the build machine's copy
+rarely matches the user's. Build it locally:
+
+```bat
+cd custom_nodes\ComfyUI-GGUF\xpu_dequant
+build_xpu_dequant.bat
+```
+
+Set `TORCH_PATH` first if the script cannot find torch on its own. Without the
+bmg build, Battlemage falls back to the portable SPIR-V build, which JIT-compiles
+its kernel on the first call.
+
+Any device with no matching AOT build - and any AOT build that fails to load,
+whether because it is missing, corrupt, or built against a different torch ABI -
+falls back to SPIR-V and then to the PyTorch path. A mismatch costs startup time,
+never correctness.
 
 That ~2.7 s is a one-off startup cost per process, not per step, so it does not
 affect steady-state throughput. It is paid again on every ComfyUI restart

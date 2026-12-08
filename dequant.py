@@ -512,24 +512,34 @@ _XPU_SYCL_OP = None
 _XPU_SYCL_TRIED = False
 _XPU_SYCL_LOAD_ERRORS = []
 _XPU_SYCL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xpu_dequant")
-# Two builds of the same kernel. The DG2 one is AOT-compiled for Xe-HPG and starts
-# in ~9 ms; the SPIR-V one JIT-compiles at runtime (~590 ms once) but runs on any
-# Intel GPU. They register the same torch op, so exactly one may be loaded per
-# process - the loader below picks one and stops.
+# Builds of the same kernel. The AOT ones start in ~9 ms but only run on the
+# architecture they were compiled for; the SPIR-V one JIT-compiles at runtime
+# (~2.7 s once, ~9 ms with SYCL_CACHE_PERSISTENT) and runs on any Intel GPU. They
+# all register the same torch op, so exactly one may be loaded per process - the
+# loader below picks one and stops.
 _XPU_SYCL_LIB_DG2 = os.path.join(_XPU_SYCL_DIR, "gguf_dequant_xpu_dg2.pyd")
+_XPU_SYCL_LIB_BMG = os.path.join(_XPU_SYCL_DIR, "gguf_dequant_xpu_bmg.pyd")
 _XPU_SYCL_LIB_SPIR64 = os.path.join(_XPU_SYCL_DIR, "gguf_dequant_xpu_spir64.pyd")
-# Xe-HPG / DG2 parts that the AOT build targets.
-_XPU_DG2_DEVICE_HINTS = ("a770", "a750", "a580", "a380", "a310", "arc(tm) a")
+# AOT builds are keyed by GPU IP version, not by product name: one bmg binary
+# covers every Battlemage part (B580, B570, B770, ...) and one dg2 binary covers
+# the whole Arc A-series. The version string matches what "ocloc ids <target>"
+# reports, and torch exposes it directly on the device properties.
+_XPU_AOT_BUILD_BY_IP = {
+    "12.55": _XPU_SYCL_LIB_DG2,  # Xe-HPG / DG2
+    "20.1": _XPU_SYCL_LIB_BMG,   # Xe2 / Battlemage
+}
 _XPU_SYCL_CPU_STREAM_MIN_ELEMS = 16 * 1024 * 1024  # Stream large CPU tensors (e.g. token_embd) via XPU
 
 
-def _is_dg2_device() -> bool:
-    """Whether the active XPU looks like an Xe-HPG part the AOT build targets."""
+def _xpu_aot_build():
+    """AOT kernel built for this GPU's IP version, or None when there is none."""
     try:
-        name = torch.xpu.get_device_name(0).lower()
+        version = str(torch.xpu.get_device_properties(0).version)
     except Exception:
-        return False
-    return any(hint in name for hint in _XPU_DG2_DEVICE_HINTS)
+        return None
+    # "12.55.8" -> "12.55": the patch level does not change the target.
+    major_minor = ".".join(version.split(".")[:2])
+    return _XPU_AOT_BUILD_BY_IP.get(major_minor)
 
 
 def _try_load_xpu_sycl(lib_path: str):
@@ -558,12 +568,14 @@ def _get_xpu_sycl_op():
     if not (hasattr(torch, "xpu") and torch.xpu.is_available()):
         return None
 
-    # Both builds register the same op, so load exactly one: prefer the AOT build
-    # on the hardware it targets, then fall back to SPIR-V, which JIT-compiles for
-    # whatever GPU is actually present.
+    # Every build registers the same op, so load exactly one: prefer the AOT build
+    # compiled for this GPU's IP version, then fall back to SPIR-V, which
+    # JIT-compiles for whatever GPU is actually present. A build for the wrong
+    # architecture still loads and registers, but its kernels never match, so the
+    # first call silently JIT-compiles and costs the same as the portable build.
     del _XPU_SYCL_LOAD_ERRORS[:]
-    dg2 = _is_dg2_device()
-    candidates = [_XPU_SYCL_LIB_DG2, _XPU_SYCL_LIB_SPIR64] if dg2 else [_XPU_SYCL_LIB_SPIR64, _XPU_SYCL_LIB_DG2]
+    aot = _xpu_aot_build()
+    candidates = [aot, _XPU_SYCL_LIB_SPIR64] if aot else [_XPU_SYCL_LIB_SPIR64]
 
     for lib_path in candidates:
         op = _try_load_xpu_sycl(lib_path)

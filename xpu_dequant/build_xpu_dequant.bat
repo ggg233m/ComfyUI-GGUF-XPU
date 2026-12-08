@@ -1,13 +1,17 @@
 @echo off
-rem Build both variants of the GGUF dequantization kernel.
+rem Build the GGUF dequantization kernel variants.
 rem
 rem   gguf_dequant_xpu_dg2.pyd     AOT for Xe-HPG (Arc A-series). Starts in ~9 ms
 rem                                but only runs on DG2 hardware.
+rem   gguf_dequant_xpu_bmg.pyd     AOT for Xe2 (Arc B-series / Battlemage).
+rem                                Starts in ~9 ms but only runs on BMG hardware.
 rem   gguf_dequant_xpu_spir64.pyd  Plain SPIR-V. JIT-compiles on first call
-rem                                (~590 ms once) and runs on any Intel GPU.
+rem                                (~2.7 s once) and runs on any Intel GPU.
 rem
-rem dequant.py prefers the AOT build when the device looks like DG2 and falls
-rem back to SPIR-V otherwise. Ship both; they are small.
+rem dequant.py picks the AOT build whose GPU IP version matches the device
+rem (12.55 for DG2, 20.1 for BMG) and falls back to SPIR-V otherwise. Build every
+rem variant the hardware you ship to needs; they are small and cost nothing when
+rem the device does not match.
 rem
 rem Requires the Intel oneAPI compiler and a torch XPU build. Both are located
 rem automatically; set ONEAPI_ROOT or TORCH_PATH to override.
@@ -41,6 +45,12 @@ icx-cl %COMMON% -fsycl-targets=spir64_gen -Xs "-device dg2" %INCLUDES% %WARN% ^
  gguf_dequant_xpu.cpp ^
  /Fe:gguf_dequant_xpu_dg2.pyd %LIBS% 2>&1
 echo DG2_EXITCODE=%errorlevel%
+
+echo === Building AOT variant for BMG (Xe2 / Arc B-series) ===
+icx-cl %COMMON% -fsycl-targets=spir64_gen -Xs "-device bmg" %INCLUDES% %WARN% ^
+ gguf_dequant_xpu.cpp ^
+ /Fe:gguf_dequant_xpu_bmg.pyd %LIBS% 2>&1
+echo BMG_EXITCODE=%errorlevel%
 
 echo === Building portable SPIR-V variant ===
 icx-cl %COMMON% -fsycl-targets=spir64 %INCLUDES% %WARN% ^
