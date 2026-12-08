@@ -83,8 +83,8 @@ print(get_gguf_route_diagnostics())
 
 `COMFYUI_GGUF_XPU_SYCL` (default `1`) selects the plugin's own SYCL
 dequantization kernel, `xpu_dequant/gguf_dequant_xpu_*.pyd`, ahead of the
-PyTorch fallback. Exactly one build is loaded per process, chosen by the GPU's IP
-version rather than its product name:
+PyTorch fallback. Exactly one build is loaded per process, chosen by the active
+device's IP version rather than its product name:
 
 | Build | IP version | Targets | First call |
 |-------|-----------|---------|------------|

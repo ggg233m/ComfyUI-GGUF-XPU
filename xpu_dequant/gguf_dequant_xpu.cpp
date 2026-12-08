@@ -988,12 +988,15 @@ TORCH_LIBRARY_IMPL(comfyui_gguf_xpu, CatchAll, m) {
     return "torch " COMFYUI_GGUF_STR(TORCH_VERSION_MAJOR) "."
            COMFYUI_GGUF_STR(TORCH_VERSION_MINOR) "."
            COMFYUI_GGUF_STR(TORCH_VERSION_PATCH)
-#ifdef USE_XPU
-           "+xpu"
-#endif
            " msvc=" COMFYUI_GGUF_STR(_MSC_VER)
            " stl_debug=" COMFYUI_GGUF_STR(_ITERATOR_DEBUG_LEVEL)
-           " built=" __DATE__ " " __TIME__;
+#ifdef COMFYUI_GGUF_BUILD_STAMP
+           // Opt-in: __DATE__/__TIME__ change the binary on every rebuild, which
+           // turns each shipped .pyd into an unreviewable diff. Only stamp a
+           // build that is being published.
+           " built=" __DATE__ " " __TIME__
+#endif
+        ;
   });
 }
 

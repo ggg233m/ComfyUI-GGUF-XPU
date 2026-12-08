@@ -512,11 +512,12 @@ _XPU_SYCL_OP = None
 _XPU_SYCL_TRIED = False
 _XPU_SYCL_LOAD_ERRORS = []
 _XPU_SYCL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xpu_dequant")
-# Builds of the same kernel. The AOT ones start in ~9 ms but only run on the
-# architecture they were compiled for; the SPIR-V one JIT-compiles at runtime
-# (~2.7 s once, ~9 ms with SYCL_CACHE_PERSISTENT) and runs on any Intel GPU. They
-# all register the same torch op, so exactly one may be loaded per process - the
-# loader below picks one and stops.
+# Builds of the same kernel. An AOT one starts in ~9 ms on the architecture it
+# targets; on any other GPU its kernels do not match and the first call falls
+# back to compiling the embedded SPIR-V, which costs the same as the portable
+# build. The portable build JIT-compiles (~2.7 s once, ~9 ms with
+# SYCL_CACHE_PERSISTENT) on any Intel GPU. They all register the same torch op,
+# so exactly one may be loaded per process - the loader below picks one and stops.
 _XPU_SYCL_LIB_DG2 = os.path.join(_XPU_SYCL_DIR, "gguf_dequant_xpu_dg2.pyd")
 _XPU_SYCL_LIB_BMG = os.path.join(_XPU_SYCL_DIR, "gguf_dequant_xpu_bmg.pyd")
 _XPU_SYCL_LIB_SPIR64 = os.path.join(_XPU_SYCL_DIR, "gguf_dequant_xpu_spir64.pyd")
@@ -524,9 +525,9 @@ _XPU_SYCL_LIB_SPIR64 = os.path.join(_XPU_SYCL_DIR, "gguf_dequant_xpu_spir64.pyd"
 # covers every Battlemage part (B580, B570, B770, ...) and one dg2 binary covers
 # the whole Arc A-series. The version string matches what "ocloc ids <target>"
 # reports, and torch exposes it directly on the device properties.
-_XPU_AOT_BUILD_BY_IP = {
-    "12.55": _XPU_SYCL_LIB_DG2,  # Xe-HPG / DG2
-    "20.1": _XPU_SYCL_LIB_BMG,   # Xe2 / Battlemage
+_XPU_AOT_TARGET_BY_IP = {
+    "12.55": "dg2",  # Xe-HPG / DG2
+    "20.1": "bmg",   # Xe2 / Battlemage
 }
 _XPU_SYCL_CPU_STREAM_MIN_ELEMS = 16 * 1024 * 1024  # Stream large CPU tensors (e.g. token_embd) via XPU
 
@@ -534,12 +535,26 @@ _XPU_SYCL_CPU_STREAM_MIN_ELEMS = 16 * 1024 * 1024  # Stream large CPU tensors (e
 def _xpu_aot_build():
     """AOT kernel built for this GPU's IP version, or None when there is none."""
     try:
-        version = str(torch.xpu.get_device_properties(0).version)
+        # Follow the active device, not device 0: a machine can put integrated
+        # graphics at index 0, and the op dispatches on the tensor's device.
+        device = torch.xpu.current_device()
+        version = str(torch.xpu.get_device_properties(device).version).strip()
     except Exception:
         return None
     # "12.55.8" -> "12.55": the patch level does not change the target.
-    major_minor = ".".join(version.split(".")[:2])
-    return _XPU_AOT_BUILD_BY_IP.get(major_minor)
+    target = _XPU_AOT_TARGET_BY_IP.get(".".join(version.split(".")[:2]))
+    if target is None:
+        logging.info(
+            "ComfyUI-GGUF: no AOT kernel for GPU IP version %s; using the portable build",
+            version,
+        )
+        return None
+    # Resolve the path here rather than storing it in the table, so the module
+    # level constants stay the single place that knows where the builds live.
+    return {
+        "dg2": _XPU_SYCL_LIB_DG2,
+        "bmg": _XPU_SYCL_LIB_BMG,
+    }[target]
 
 
 def _kernel_build_info():
@@ -554,7 +569,7 @@ def _kernel_build_info():
 def _try_load_xpu_sycl(lib_path: str):
     """Load one kernel build and return its op, or None if it will not load."""
     if not os.path.isfile(lib_path):
-        logging.debug("ComfyUI-GGUF: %s is missing", os.path.basename(lib_path))
+        _XPU_SYCL_LOAD_ERRORS.append(f"{os.path.basename(lib_path)}: not built")
         return None
     try:
         torch.ops.load_library(lib_path)
@@ -566,7 +581,12 @@ def _try_load_xpu_sycl(lib_path: str):
             f"{os.path.basename(lib_path)}: {exc} (running torch {torch.__version__})"
         )
         return None
-    return getattr(getattr(torch.ops, "comfyui_gguf_xpu", None), "dequantize", None)
+    op = getattr(getattr(torch.ops, "comfyui_gguf_xpu", None), "dequantize", None)
+    if op is None:
+        _XPU_SYCL_LOAD_ERRORS.append(
+            f"{os.path.basename(lib_path)}: loaded but registered no dequantize op"
+        )
+    return op
 
 
 def _get_xpu_sycl_op():
@@ -593,14 +613,19 @@ def _get_xpu_sycl_op():
         if op is None:
             continue
         _XPU_SYCL_OP = op
+        # A build that failed on the way here is the reason the user is on the
+        # portable kernel, and the only clue that their AOT copy went stale.
+        for line in dict.fromkeys(_XPU_SYCL_LOAD_ERRORS):
+            logging.warning("ComfyUI-GGUF: fell back after %s", line)
         # Record the build the kernel came from next to the running torch, so a
         # later upgrade that breaks the load can be traced without rebuilding.
-        logging.info(
-            "ComfyUI-GGUF: loaded native SYCL GGUF dequant (%s, built for %s; running torch %s)",
-            os.path.basename(lib_path),
-            _kernel_build_info(),
-            torch.__version__,
-        )
+        if logging.getLogger().isEnabledFor(logging.INFO):
+            logging.info(
+                "ComfyUI-GGUF: loaded native SYCL GGUF dequant (%s, built for %s; running torch %s)",
+                os.path.basename(lib_path),
+                _kernel_build_info(),
+                torch.__version__,
+            )
         return _XPU_SYCL_OP
 
     # Nothing loaded. That is a real regression - every dequantize then runs on the

@@ -177,7 +177,7 @@ cython_debug/
 # falls back to SPIR-V, and the startup log prints the torch version each kernel
 # was built for next to the one running.
 #
-# *.py[cod] above matches .pyd too, so the two shipped kernels need an explicit
+# *.py[cod] above matches .pyd too, so the three shipped kernels need an explicit
 # un-ignore. Intermediates (.obj/.lib/.exp) stay out of the tree.
 xpu_dequant/*.obj
 xpu_dequant/*.lib
