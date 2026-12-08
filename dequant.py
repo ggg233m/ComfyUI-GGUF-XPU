@@ -542,6 +542,15 @@ def _xpu_aot_build():
     return _XPU_AOT_BUILD_BY_IP.get(major_minor)
 
 
+def _kernel_build_info():
+    """The torch version and ABI the loaded kernel was compiled against."""
+    try:
+        return torch.ops.comfyui_gguf_xpu.build_info()
+    except Exception:
+        # Builds made before build_info existed cannot report it.
+        return "unknown (kernel predates build_info)"
+
+
 def _try_load_xpu_sycl(lib_path: str):
     """Load one kernel build and return its op, or None if it will not load."""
     if not os.path.isfile(lib_path):
@@ -553,7 +562,9 @@ def _try_load_xpu_sycl(lib_path: str):
         # A stale or foreign-architecture build must not abort startup: the other
         # variant, or the CPU path, still works. Remember why it failed so a total
         # failure can say something more useful than "no kernel loaded".
-        _XPU_SYCL_LOAD_ERRORS.append(f"{os.path.basename(lib_path)}: {exc}")
+        _XPU_SYCL_LOAD_ERRORS.append(
+            f"{os.path.basename(lib_path)}: {exc} (running torch {torch.__version__})"
+        )
         return None
     return getattr(getattr(torch.ops, "comfyui_gguf_xpu", None), "dequantize", None)
 
@@ -582,7 +593,14 @@ def _get_xpu_sycl_op():
         if op is None:
             continue
         _XPU_SYCL_OP = op
-        logging.info("ComfyUI-GGUF: loaded native SYCL GGUF dequant (%s)", os.path.basename(lib_path))
+        # Record the build the kernel came from next to the running torch, so a
+        # later upgrade that breaks the load can be traced without rebuilding.
+        logging.info(
+            "ComfyUI-GGUF: loaded native SYCL GGUF dequant (%s, built for %s; running torch %s)",
+            os.path.basename(lib_path),
+            _kernel_build_info(),
+            torch.__version__,
+        )
         return _XPU_SYCL_OP
 
     # Nothing loaded. That is a real regression - every dequantize then runs on the

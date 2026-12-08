@@ -166,15 +166,16 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-# xpu_dequant ships two prebuilt kernels so a clone works without oneAPI:
+# xpu_dequant ships all three prebuilt kernels so a clone works without oneAPI:
 #   gguf_dequant_xpu_dg2.pyd     AOT for Arc A-series (~9 ms startup)
+#   gguf_dequant_xpu_bmg.pyd     AOT for Arc B-series (~9 ms startup)
 #   gguf_dequant_xpu_spir64.pyd  SPIR-V, JIT at runtime, any Intel GPU
-# Rebuild both with xpu_dequant/build_xpu_dequant.bat.
+# Rebuild them with xpu_dequant/build_xpu_dequant.bat.
 #
-# gguf_dequant_xpu_bmg.pyd (AOT for Arc B-series) is deliberately NOT shipped:
-# it binds to the torch ABI it was compiled against, and the machine that builds
-# the release usually runs a different one. Battlemage users build it locally with
-# the same script and get the AOT startup instead of the JIT one.
+# All three bind to the torch ABI they were compiled against, so all three go
+# stale together after a torch upgrade. A stale build fails to load, the loader
+# falls back to SPIR-V, and the startup log prints the torch version each kernel
+# was built for next to the one running.
 #
 # *.py[cod] above matches .pyd too, so the two shipped kernels need an explicit
 # un-ignore. Intermediates (.obj/.lib/.exp) stay out of the tree.
@@ -194,4 +195,5 @@ xpu_dequant/*.exp
 # Must stay last: *.py[cod] earlier in this file matches .pyd as well, and
 # git honours the last matching rule, so these un-ignores have to come after it.
 !xpu_dequant/gguf_dequant_xpu_dg2.pyd
+!xpu_dequant/gguf_dequant_xpu_bmg.pyd
 !xpu_dequant/gguf_dequant_xpu_spir64.pyd

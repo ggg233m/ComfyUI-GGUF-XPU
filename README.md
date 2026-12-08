@@ -97,23 +97,30 @@ cover a whole family: every Battlemage part shares 20.1, so `bmg` alone is
 enough. `ocloc ids dg2` and `ocloc ids bmg` report these numbers, and
 `torch.xpu.get_device_properties(0).version` returns the same string.
 
-Only the DG2 and SPIR-V builds are shipped. The Battlemage build is not, because
-it binds to the torch ABI it was compiled against and the build machine's copy
-rarely matches the user's. Build it locally:
+All three builds ship prebuilt, so a clone works without oneAPI. They bind to the
+torch ABI they were compiled against, which means a torch upgrade can leave them
+stale. Rebuild after one:
 
 ```bat
 cd custom_nodes\ComfyUI-GGUF\xpu_dequant
 build_xpu_dequant.bat
 ```
 
-Set `TORCH_PATH` first if the script cannot find torch on its own. Without the
-bmg build, Battlemage falls back to the portable SPIR-V build, which JIT-compiles
-its kernel on the first call.
+Set `TORCH_PATH` first if the script cannot find torch on its own.
 
-Any device with no matching AOT build - and any AOT build that fails to load,
-whether because it is missing, corrupt, or built against a different torch ABI -
-falls back to SPIR-V and then to the PyTorch path. A mismatch costs startup time,
-never correctness.
+A stale build fails to load, and the loader falls back to SPIR-V and then to the
+PyTorch path, so a mismatch costs startup time and never correctness. To make
+that traceable, each kernel records the toolchain it was built with and the
+startup log prints it next to the running torch:
+
+```
+loaded native SYCL GGUF dequant (gguf_dequant_xpu_dg2.pyd,
+  built for torch 2.15.0 msvc=1944 stl_debug=0 built=Dec  8 2026 19:05:32;
+  running torch 2.15.0+xpu)
+```
+
+If the two torch versions differ, rebuild. A load failure is logged the same way,
+with the running torch appended to the error.
 
 That ~2.7 s is a one-off startup cost per process, not per step, so it does not
 affect steady-state throughput. It is paid again on every ComfyUI restart

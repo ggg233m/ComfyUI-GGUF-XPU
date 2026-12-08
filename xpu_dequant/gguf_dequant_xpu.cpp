@@ -6,11 +6,13 @@
 #include <ATen/ATen.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/library.h>
+#include <torch/headeronly/version.h>
 
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
 #include <optional>
+#include <string>
 
 namespace comfyui_gguf_xpu {
 namespace {
@@ -966,9 +968,33 @@ at::Tensor dequantize_xpu(const at::Tensor& blocks, int64_t qtype,
 }  // namespace
 }  // namespace comfyui_gguf_xpu
 
+// Stamped at build time so a load failure can be traced to the torch the kernel
+// was compiled against instead of the one currently installed.
+#define COMFYUI_GGUF_STR2(x) #x
+#define COMFYUI_GGUF_STR(x) COMFYUI_GGUF_STR2(x)
+
 TORCH_LIBRARY(comfyui_gguf_xpu, m) {
   // grid defaults to None so the original three-argument form still works.
   m.def("dequantize(Tensor blocks, int qtype, ScalarType out_dtype, Tensor? grid=None) -> Tensor");
+  m.def("build_info() -> str");
+}
+
+TORCH_LIBRARY_IMPL(comfyui_gguf_xpu, CatchAll, m) {
+  m.impl("build_info", []() -> std::string {
+    // MSVC ABI markers: the compiler version and the STL debug level both change
+    // the mangled names this object file imports, so record them next to torch's
+    // own version. _GLIBCXX_USE_CXX11_ABI is a libstdc++ macro and says nothing
+    // here.
+    return "torch " COMFYUI_GGUF_STR(TORCH_VERSION_MAJOR) "."
+           COMFYUI_GGUF_STR(TORCH_VERSION_MINOR) "."
+           COMFYUI_GGUF_STR(TORCH_VERSION_PATCH)
+#ifdef USE_XPU
+           "+xpu"
+#endif
+           " msvc=" COMFYUI_GGUF_STR(_MSC_VER)
+           " stl_debug=" COMFYUI_GGUF_STR(_ITERATOR_DEBUG_LEVEL)
+           " built=" __DATE__ " " __TIME__;
+  });
 }
 
 TORCH_LIBRARY_IMPL(comfyui_gguf_xpu, XPU, m) {
