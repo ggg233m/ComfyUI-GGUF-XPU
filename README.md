@@ -11,6 +11,11 @@ node owns GGUF tensor loading and logical shapes; Comfy Kitchen owns backend
 selection, native-kernel dispatch, failure quarantine, and portable eager
 fallback. The node no longer imports Omni XPU Kernel directly.
 
+On XPU the plugin also ships its own SYCL dequantization kernel, which runs
+ahead of the Kitchen route for the formats it covers - see
+[Native SYCL dequant kernel](#native-sycl-dequant-kernel). Set
+`COMFYUI_GGUF_XPU_SYCL=0` to route everything through Kitchen instead.
+
 > **Acknowledgement**: This project is based on
 > [city96/ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF). We thank City96
 > and upstream contributors for the GGUF loader and reference dequantization
@@ -22,17 +27,34 @@ compatible Comfy Kitchen and Omni XPU Kernel revisions in its Omni image.
 
 ### Supported Quantization Formats
 
-| Format | Comfy Kitchen XPU/eager | Legacy Triton | Plugin PyTorch |
-|--------|-------------------------|---------------|----------------|
-| Q4_0 | Yes | Yes | Yes |
-| Q4_1 | Yes | Yes | Yes |
-| Q8_0 | Yes | Yes | Yes |
-| Q4_K | Yes | No | Yes |
-| Q6_K | Yes | No | Yes |
-| Other upstream formats | No | No | Yes |
+| Format | SYCL XPU | Comfy Kitchen XPU/eager | Legacy Triton | Plugin PyTorch |
+|--------|:--------:|:-----------------------:|:-------------:|:--------------:|
+| Q4_0 | Yes | Yes | Yes | Yes |
+| Q4_1 | Yes | Yes | Yes | Yes |
+| Q5_0 | Yes | No | No | Yes |
+| Q5_1 | Yes | No | No | Yes |
+| Q8_0 | Yes | Yes | Yes | Yes |
+| Q2_K | Yes | No | No | Yes |
+| Q3_K | Yes | No | No | Yes |
+| Q4_K | Yes | Yes | No | Yes |
+| Q5_K | Yes | No | No | Yes |
+| Q6_K | Yes | Yes | No | Yes |
+| IQ1_S | Yes | No | No | Yes |
+| IQ2_XXS | Yes | No | No | Yes |
+| IQ2_XS | Yes | No | No | Yes |
+| IQ2_S | Yes | No | No | Yes |
+| IQ3_XXS | Yes | No | No | Yes |
+| IQ3_S | Yes | No | No | Yes |
+| IQ4_NL | Yes | No | No | Yes |
+| IQ4_XS | Yes | No | No | Yes |
+| BF16 | Yes | No | No | Yes |
+| Other upstream formats | No | No | No | Yes |
 
-Q4_0, Q4_1, Q8_0, Q4_K, and Q6_K use the managed Kitchen route on Intel XPU.
-Other formats keep the upstream PyTorch or NumPy fallback.
+On Intel XPU the routes are tried in this order: the plugin's SYCL kernel, then
+Comfy Kitchen, then Triton, then the PyTorch fallback. So the five formats
+Kitchen can take reach it only when `COMFYUI_GGUF_XPU_SYCL=0`, or when the
+request is not something the SYCL route handles: a tensor not on XPU, an output
+dtype other than bf16/fp16/fp32, or a format outside the list above.
 
 ### XPU dependencies
 
@@ -50,8 +72,10 @@ fallbacks. The optimized XPU route requires a Comfy Kitchen build that exposes
 
 ### Backend selection
 
-The default is `auto`: supported GGUF formats use Comfy Kitchen on XPU, while
-other devices preserve the existing plugin paths.
+The default is `auto`: on XPU a format is offered to the SYCL kernel first and
+then to Comfy Kitchen, while other devices preserve the existing plugin paths.
+`COMFYUI_GGUF_BACKEND` chooses among the Kitchen and Triton routes; it does not
+disable the SYCL kernel, which has its own switch.
 
 ```bash
 # Managed XPU selection (default)
@@ -82,9 +106,16 @@ print(get_gguf_route_diagnostics())
 ### Native SYCL dequant kernel
 
 `COMFYUI_GGUF_XPU_SYCL` (default `1`) selects the plugin's own SYCL
-dequantization kernel, `xpu_dequant/gguf_dequant_xpu_*.pyd`, ahead of the
-PyTorch fallback. Exactly one build is loaded per process, chosen by the active
-device's IP version rather than its product name:
+dequantization kernel, `xpu_dequant/gguf_dequant_xpu_*.pyd`, ahead of every
+other route. It covers far more formats than the Kitchen route does:
+
+```
+Q2_K Q3_K Q4_0 Q4_1 Q4_K Q5_0 Q5_1 Q5_K Q6_K Q8_0
+IQ1_S IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_NL IQ4_XS BF16
+```
+
+Output dtypes are bf16, fp16 and fp32. Exactly one build is loaded per process,
+chosen by the active device's IP version rather than its product name:
 
 | Build | IP version | Targets | First call |
 |-------|-----------|---------|------------|
@@ -177,12 +208,25 @@ the environment, not in Python.
 Devices that load a matching AOT build already start in ~9 ms and need neither
 cache.
 
-### Integration test
+### Tests
+
+The dequantization tests need only torch and an Intel GPU:
+
+```bash
+python -m pytest -q tests/test_gguf_quants.py
+```
+
+They check the SYCL kernels against `gguf.quants.dequantize` bit for bit, and
+guard the fallback that keeps a stale or missing kernel from failing silently.
+
+The Kitchen integration test additionally needs a Comfy Kitchen checkout:
 
 ```bash
 PYTHONPATH=/path/to/comfy-kitchen-xpu \
   python -m pytest -q tests/test_kitchen_gguf.py
 ```
+
+`COMFYUI_GGUF_DEBUG=1` logs which route each format took.
 
 ---
 

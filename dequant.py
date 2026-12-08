@@ -795,9 +795,10 @@ def dequantize(data, qtype, oshape, dtype=None):
     Dequantize tensor back to usable shape/dtype
     
     Kernel selection priority:
-    1. Comfy Kitchen (Intel XPU: Q4_0, Q4_1, Q8_0, Q4_K, Q6_K)
-    2. Triton (XPU/CUDA: Q4_0, Q8_0, Q4_1)
-    3. PyTorch (fallback)
+    1. Native SYCL kernel (Intel XPU, COMFYUI_GGUF_XPU_SYCL=1)
+    2. Comfy Kitchen (Intel XPU: Q4_0, Q4_1, Q8_0, Q4_K, Q6_K)
+    3. Triton (XPU/CUDA: Q4_0, Q8_0, Q4_1)
+    4. PyTorch (fallback)
     """
     block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
     
